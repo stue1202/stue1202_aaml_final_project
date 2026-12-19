@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "npu_fc.h"  // AAML final project: matrix-multiply NPU driver
 
 namespace tflite {
 namespace {
@@ -258,7 +259,24 @@ TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
     TransposeRowsColumnsImpl<float>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt8) {
-    TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
+    // AAML final project: plain 2-D byte transpose of the last two dims
+    // (same result as reference_ops::Transpose, without its generic indexing).
+    const RuntimeShape shape = tflite::micro::GetTensorShape(&tensor_in);
+    const int rank = shape.DimensionsCount();
+    const int rows = shape.Dims(rank - 2);
+    const int cols = shape.Dims(rank - 1);
+    const int batches = shape.FlatSize() / (rows * cols);
+    const int8_t* src = tflite::micro::GetTensorData<int8_t>(&tensor_in);
+    int8_t* dst = tflite::micro::GetTensorData<int8_t>(tensor_out);
+    for (int b = 0; b < batches; ++b) {
+      for (int r = 0; r < rows; ++r) {
+        const int8_t* s_row = src + r * cols;
+        int8_t* d_col = dst + r;
+        for (int c = 0; c < cols; ++c) d_col[c * rows] = s_row[c];
+      }
+      src += rows * cols;
+      dst += rows * cols;
+    }
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt16) {
     TransposeRowsColumnsImpl<int16_t>(tensor_in, tensor_out);
@@ -413,6 +431,53 @@ TfLiteStatus EvalInt8(TfLiteContext* context, const OpData& data,
   op_params.quantized_activation_max = data.quantization->output_activation_max;
   op_params.lhs_cacheable = data.lhs_is_constant_tensor;
   op_params.rhs_cacheable = data.rhs_is_constant_tensor;
+
+  // AAML final project: run every batch (attention head) on the NPU.
+  // Here rhs holds W as [batch][N][K] and lhs holds X as [batch][M][K]
+  // (lhs_shape is passed with its last two dims swapped, i.e. [.., K, M]).
+  // The reference computes sum_k (W[n][k] + weights_offset) *
+  // (X[m][k] + input_offset) and stores it at out[m * N + n].
+  {
+    const RuntimeShape ext_l = RuntimeShape::ExtendedShape(5, lhs_shape);
+    const RuntimeShape ext_r = RuntimeShape::ExtendedShape(5, rhs_shape);
+    const int k_dim = ext_r.Dims(4);
+    const int n_dim = ext_r.Dims(3);
+    const int m_dim = ext_l.Dims(4);
+    bool same_batches = ext_l.Dims(3) == k_dim;
+    int batches = 1;
+    for (int i = 0; i < 3; ++i) {
+      same_batches = same_batches && ext_l.Dims(i) == ext_r.Dims(i);
+      batches *= ext_l.Dims(i);
+    }
+    if (same_batches && npu_mm_supported(m_dim, k_dim, n_dim)) {
+      const int8_t* x = tflite::micro::GetTensorData<int8_t>(&lhs);
+      const int8_t* w = tflite::micro::GetTensorData<int8_t>(&rhs);
+      int8_t* y = tflite::micro::GetTensorData<int8_t>(output);
+      const uint32_t x_sz = (uint32_t)(batches * m_dim * k_dim);
+      const uint32_t w_sz = (uint32_t)(batches * n_dim * k_dim);
+      const uint32_t y_sz = (uint32_t)(batches * m_dim * n_dim);
+      npu_cbo_clean_range(x, x_sz);   // both operands are activations
+      npu_cbo_clean_range(w, w_sz);
+      npu_cbo_flush_range(y, y_sz);
+      npu_mm_config(m_dim, k_dim, n_dim, op_params.input_offset,
+                    op_params.weights_offset, op_params.output_offset,
+                    op_params.output_multiplier, op_params.output_shift,
+                    op_params.quantized_activation_min,
+                    op_params.quantized_activation_max, false);
+      for (int b = 0; b < batches; ++b) {
+        npu_mm_launch(x + b * m_dim * k_dim, w + b * n_dim * k_dim, nullptr,
+                      y + b * m_dim * n_dim);
+      }
+      if (!aaml_von(0)) return kTfLiteOk;
+      aaml_vsave(y, y_sz);
+      reference_ops::BatchMatMul<int8_t, int32_t>(
+          op_params, rhs_shape, tflite::micro::GetTensorData<int8_t>(&rhs),
+          lhs_shape, tflite::micro::GetTensorData<int8_t>(&lhs), output_shape,
+          tflite::micro::GetTensorData<int8_t>(output));
+      aaml_vcheck("bmm", y, y_sz, m_dim, k_dim, n_dim);
+      return kTfLiteOk;
+    }
+  }
 
   // Note we pass RHS args first, LHS args second. See note for Eval.
   reference_ops::BatchMatMul<int8_t, int32_t>(

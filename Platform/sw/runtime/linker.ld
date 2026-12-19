@@ -26,6 +26,7 @@ SECTIONS
         . = ALIGN(4);
         _srodata = .;
         *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
         _erodata = .;
     } > DDR3_RAM
 
@@ -33,6 +34,7 @@ SECTIONS
         . = ALIGN(4);
         _sdata = .;
         *(.data .data.*)
+        *(.sdata .sdata.*)          /* small initialised globals */
         _edata = .;
     } > DDR3_RAM
 
@@ -41,7 +43,9 @@ SECTIONS
         _bss_start = .;
         __bss_start = .;
         *(.bss .bss.*)
-        *(COMMON)
+        *(.sbss .sbss.*)            /* small zero-initialised globals: must be */
+        *(.scommon)                 /* inside [__bss_start, __bss_end) so that */
+        *(COMMON)                   /* crt0 clears them                        */
         . = ALIGN(4);
         _bss_end = .;
         __bss_end = .;
