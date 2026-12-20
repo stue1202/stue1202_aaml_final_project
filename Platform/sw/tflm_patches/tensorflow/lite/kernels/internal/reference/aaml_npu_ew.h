@@ -90,6 +90,35 @@ inline bool AamlEwRowSum(const int8_t* in, int rows, int cols, int32_t* out) {
   npu_ew_run(kNpuEwRowSum, in, kNpuEwFull, in, kNpuEwFull, out, rows, cols, q);
   return true;
 }
+// [batches][rows][cols] int8 -> [batches][cols][rows] on the elementwise unit:
+// a multiply by a constant 1 with identity requantisation (MBQM(2x, 2^30) =
+// x), reading A transposed. Each launch preloads up to 4093 bytes of source
+// rows into the unit's operand buffer.
+inline bool AamlEwTranspose2D(const int8_t* src, int8_t* dst, int batches,
+                              int rows, int cols) {
+  if (!NPU_FC_AVAILABLE) return false;
+  if (batches < 1 || rows < 2 || cols < 1 || cols > 4093 || rows > 65535)
+    return false;
+  int chunk = 4093 / cols;           // source rows per launch
+  if (chunk > 2048) chunk = 2048;    // output row length limit
+  if (chunk < 1) return false;
+  static const int8_t kOne = 1;
+  const NpuEwQuant q = {0, 0, 0, 0, 0, 0, 0, 1 << 30, 1, 0, -128, 127};
+  const uint32_t total = (uint32_t)batches * (uint32_t)rows * (uint32_t)cols;
+  npu_cbo_clean_range(src, total);
+  npu_cbo_flush_range(dst, total);
+  for (int b = 0; b < batches; ++b) {
+    const int8_t* s = src + (size_t)b * rows * cols;
+    int8_t* d = dst + (size_t)b * rows * cols;
+    for (int t0 = 0; t0 < rows; t0 += chunk) {
+      const int n = rows - t0 < chunk ? rows - t0 : chunk;
+      npu_ew_run(kNpuEwMul, s + (size_t)t0 * cols, kNpuEwFull, &kOne,
+                 kNpuEwScalar, d + t0, cols, n, q, rows, true);
+    }
+  }
+  return true;
+}
+
 template <typename T, typename U>
 inline bool AamlEwRowSum(const T*, int, int, U*) {
   return false;  // only int8 -> int32 is offloaded

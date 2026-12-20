@@ -73,6 +73,13 @@ EW_CASES=(
   "119 sm2 full full 1000 125 --yoff 1"
   "120 sm2 full full 9 300 --aoff 2 --yoff 3"
   "121 sm2 full full 1024 64 --aoff 1"
+  # transposed A (BMM V transpose: R = head dim, D = source-row chunk)
+  "122 mul full scalar 64 63 --trn --identity --ystride 125"
+  "123 mul full scalar 64 62 --trn --identity --ystride 125 --aoff 0 --yoff 3"
+  "124 mul full scalar 7 5 --trn --identity --ystride 9 --aoff 2 --boff 1 --yoff 1"
+  "125 mul full scalar 33 31 --trn --aoff 1 --yoff 2"
+  "126 add full full 20 30 --ystride 37 --yoff 1"
+  "127 mul full scalar 2 2045 --trn --identity --aoff 3"
 )
 for c in "${EW_CASES[@]}"; do
   set -- $c

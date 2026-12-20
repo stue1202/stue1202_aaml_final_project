@@ -61,6 +61,10 @@ def main():
     ap.add_argument("--aoff", type=int, default=0)
     ap.add_argument("--boff", type=int, default=0)
     ap.add_argument("--yoff", type=int, default=0)
+    ap.add_argument("--trn", action="store_true", help="A read transposed (A[c*R+r])")
+    ap.add_argument("--ystride", type=int, default=0, help="output row stride (0: D)")
+    ap.add_argument("--identity", action="store_true",
+                    help="mul by a scalar 1 with identity requant (copy / transpose)")
     ap.add_argument("--memwords", type=int, default=1 << 21)
     ap.add_argument("--out", default=".")
     a = ap.parse_args()
@@ -78,6 +82,9 @@ def main():
 
     A = nrng.integers(-128, 128, size=vlen(ma)).astype(np.int64)
     B = nrng.integers(-128, 128, size=vlen(mb)).astype(np.int64)
+    if a.identity:
+        assert op == "mul" and mb == MODES["scalar"]
+        B[:] = 1
     if op in ("sm1", "sm2"):
         # rows with a narrow value range, like attention logits
         lo = nrng.integers(-128, 100, size=R)
@@ -117,6 +124,8 @@ def main():
         ls, m1, m2, sh1, sh2 = 0, 0, 0, 0, 0
         mo, sho = rng.randint(1 << 30, INT32_MAX), rng.randint(-12, 0)
     amin, amax = (max(-128, oo), 127) if rng.random() < 0.3 else (-128, 127)
+    if a.identity:
+        o1, o2, oo, mo, sho, amin, amax = 0, 0, 0, 1 << 30, 1, -128, 127
     if op == "sm2":
         oo, amin, amax = -128, -128, 127
 
@@ -139,8 +148,12 @@ def main():
             r = stoe(wrap32(raw), mo, sho)
         return min(max(r + oo, amin), amax)
 
-    def at(V, md, r, c):
+    def at(V, md, r, c, trn=False):
+        if trn:
+            return int(V[c * R + r])
         return int(V[{0: r * D + c, 1: r, 2: c, 3: 0}[md]])
+
+    ys = a.ystride if a.ystride else D
 
     def align(v, al):
         return (v + al - 1) // al * al
@@ -154,7 +167,7 @@ def main():
         y_addr = align(y_addr, 4)
     if op == "sm1":
         y_addr = align(y_addr, 8)
-    ysz = 4 * R if op == "sum" else 8 * R if op == "sm1" else R * D
+    ysz = 4 * R if op == "sum" else 8 * R if op == "sm1" else (R - 1) * ys + D
     assert y_addr + ysz + 64 <= a.memwords * 4, "increase --memwords"
 
     mem = bytearray(nrng.integers(0, 256, size=a.memwords * 4, dtype=np.uint8).tobytes())
@@ -180,11 +193,9 @@ def main():
         sums = A.reshape(R, D).sum(axis=1)
         exp[y_addr:y_addr + 4 * R] = (sums & 0xFFFFFFFF).astype("<u4").tobytes()
     else:
-        Y = np.empty(R * D, dtype=np.int64)
         for r in range(R):
-            for c in range(D):
-                Y[r * D + c] = elem(at(A, ma, r, c), at(B, mb, r, c))
-        exp[y_addr:y_addr + R * D] = (Y & 0xFF).astype(np.uint8).tobytes()
+            row = [elem(at(A, ma, r, c, a.trn), at(B, mb, r, c)) & 0xFF for c in range(D)]
+            exp[y_addr + r * ys:y_addr + r * ys + D] = bytes(row)
 
     os.makedirs(a.out, exist_ok=True)
 
@@ -195,13 +206,13 @@ def main():
 
     dump(os.path.join(a.out, "mem.hex"), mem)
     dump(os.path.join(a.out, "expect.hex"), exp)
-    ctrl = OPS[op] | (ma << 4) | (mb << 8)
+    ctrl = OPS[op] | (ma << 4) | (mb << 8) | (8 if a.trn else 0)
     vals = [a_addr, b_addr, y_addr, R, D, ctrl, o1, o2, ls, m1, sh1, m2, sh2,
-            mo, sho, oo, amin, amax]
+            mo, sho, oo, amin, amax, a.ystride]
     with open(os.path.join(a.out, "ew_params.txt"), "w") as f:
         f.write(" ".join("%08x" % (v & 0xFFFFFFFF) for v in vals) + "\n")
-    print("ew %s R=%d D=%d a=%s b=%s align(a,b,y)=%d,%d,%d"
-          % (op, R, D, a.ma, "full" if op in ("sum", "sm1", "sm2") else a.mb,
+    print("ew %s%s R=%d D=%d ys=%d a=%s b=%s align(a,b,y)=%d,%d,%d"
+          % (op, " trn" if a.trn else "", R, D, ys, a.ma, "full" if op in ("sum", "sm1", "sm2") else a.mb,
              a_addr % 4, b_addr % 4, y_addr % 4))
 
 

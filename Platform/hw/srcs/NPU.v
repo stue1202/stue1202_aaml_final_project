@@ -44,6 +44,7 @@
 //                         29 mo 30 sho 31 oo 32 amin 33 amax  (see ew_unit.v)
 //                         34 CP_SRC 35 CP_DST 36 words 37 rows 38 planes
 //                         39 sstride 40 dstride 41 splane 42 dplane (cp_unit.v)
+//                         43 EW_YSTRIDE (0 = D); EW_CTRL bit 3 = transposed A
 //   funct3 4 : START    launch a matrix-multiply run (returns immediately)
 //   funct3 5 : WAIT     block until all runs are finished, NPU_out = cycles
 //   funct3 6 : EW_START launch an elementwise / row-sum run
@@ -147,6 +148,7 @@ module NPU (
     reg [ 9:0] e_ctrl;
     reg [31:0] k_src, k_dst, k_ss, k_ds, k_sp, k_dp;     // copy unit
     reg [15:0] k_words, k_rows, k_planes;
+    reg [15:0] e_ystr;                                  // EW output row stride
     reg [31:0] e_o1, e_o2, e_ls, e_m1, e_sh1, e_m2, e_sh2, e_mo, e_sho, e_oo, e_amin, e_amax;
 
     task cfg_wr(input [5:0] idx, input [31:0] v);
@@ -193,6 +195,7 @@ module NPU (
             6'd40: k_ds     <= v;
             6'd41: k_sp     <= v;
             6'd42: k_dp     <= v;
+            6'd43: e_ystr   <= v[15:0];
             default: ;
         endcase
     endtask
@@ -260,6 +263,7 @@ module NPU (
             c_m <= 8'd1;  c_k <= 12'd4; c_n <= 12'd4;
             c_inoff <= 32'd0; c_outoff <= 32'd0; c_mult <= 32'd0; c_shift <= 32'd0;
             c_amin <= 32'hFFFF_FF80; c_amax <= 32'd127; c_hasb <= 1'b0; c_woff <= 32'd0;
+            e_ystr <= 16'd0;
         end else begin
             NPU_done  <= 1'b0;
             run_go    <= 1'b0;
@@ -1114,6 +1118,8 @@ module NPU (
         .op     (e_ctrl[2:0]),
         .mode_a (e_ctrl[5:4]),
         .mode_b (e_ctrl[9:8]),
+        .a_trn  (e_ctrl[3]),
+        .y_stride (e_ystr),
         .o1 (e_o1), .o2 (e_o2), .ls (e_ls), .m1 (e_m1), .sh1 (e_sh1),
         .m2 (e_m2), .sh2 (e_sh2), .mo (e_mo), .sho (e_sho), .oo (e_oo),
         .amin (e_amin), .amax (e_amax),

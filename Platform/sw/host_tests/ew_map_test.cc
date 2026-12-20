@@ -38,7 +38,8 @@ void npu_host_mm_launch(const int8_t* x, const int8_t* w, const int32_t* b, int8
     }
 }
 void npu_host_ew_run(int op, const void* av, int ma, const void* bv, int mb, void* yv,
-                     int rows, int cols, const NpuEwQuant& q) {
+                     int rows, int cols, const NpuEwQuant& q, int ystride, bool a_trn) {
+  const int ys = ystride ? ystride : cols;
   const int8_t* a = (const int8_t*)av;
   const int8_t* b = (const int8_t*)bv;
   if (op == kNpuEwSm1) {                 // {sum T[max - x], max} per row
@@ -86,16 +87,17 @@ void npu_host_ew_run(int op, const void* av, int ma, const void* bv, int mb, voi
     return md == kNpuEwFull ? p[r * cols + c] : md == kNpuEwRow ? p[r]
          : md == kNpuEwCol ? p[c] : p[0];
   };
+  auto at_a = [&](int r, int c) { return a_trn ? a[c * rows + r] : at(a, ma, r, c); };
   int8_t* y = (int8_t*)yv;
   for (int r = 0; r < rows; ++r)
     for (int c = 0; c < cols; ++c) {
-      const int x = at(a, ma, r, c), z = at(b, mb, r, c);
+      const int x = at_a(r, c), z = at(b, mb, r, c);
       int32_t raw;
       if (op == kNpuEwAdd) raw = t1[x + 128] + t2[z + 128];
       else if (op == kNpuEwSub) raw = t1[x + 128] - t2[z + 128];
       else if (op == kNpuEwSqd) { int32_t d = t1[x + 128] - t2[z + 128]; raw = d * d; }
       else raw = (x + q.o1) * (z + q.o2);
-      y[r * cols + c] = clamp8(mbqm(raw, q.mo, q.sho) + q.oo, q.amin, q.amax);
+      y[r * ys + c] = clamp8(mbqm(raw, q.mo, q.sho) + q.oo, q.amin, q.amax);
     }
 }
 
@@ -236,6 +238,19 @@ int main() {
         o1[r] = (int8_t)(s / 512);
       }
       cmp("mean", o1, o2);
+    }
+  }
+  // BMM operand transpose on the elementwise unit
+  {
+    const int shapes[][3] = {{8, 125, 64}, {1, 2, 1}, {3, 33, 7}, {2, 125, 125}, {1, 4000, 1}, {1, 7, 600}};
+    for (const auto& sh : shapes) {
+      const int bt = sh[0], rr = sh[1], cc = sh[2];
+      std::vector<int8_t> src = rv(bt * rr * cc), got(bt * rr * cc, 0x5A), ref(bt * rr * cc);
+      for (int b = 0; b < bt; ++b)
+        for (int r = 0; r < rr; ++r)
+          for (int c = 0; c < cc; ++c) ref[b * rr * cc + c * rr + r] = src[b * rr * cc + r * cc + c];
+      if (!AamlEwTranspose2D(src.data(), got.data(), bt, rr, cc)) { ++checks; ++fails; printf("FAIL transpose refused %d %d %d\n", bt, rr, cc); continue; }
+      cmp("ew transpose", got, ref);
     }
   }
   printf(fails ? "EW MAP TEST FAILED (%d/%d)\n" : "EW MAP TEST PASS (%d failures, %d checks)\n", fails, checks);

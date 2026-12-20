@@ -82,7 +82,7 @@ void npu_host_mm_launch(const int8_t* x, const int8_t* w, const int32_t* bias,
                         int8_t* y);
 void npu_host_ew_run(int op, const void* a, int mode_a, const void* b,
                      int mode_b, void* y, int rows, int cols,
-                     const NpuEwQuant& q);
+                     const NpuEwQuant& q, int ystride, bool a_trn);
 static inline void npu_mm_config(int m, int k, int n, int32_t in_off,
                                  int32_t w_off, int32_t out_off, int32_t mult,
                                  int shift, int32_t act_min, int32_t act_max,
@@ -109,8 +109,9 @@ static inline bool npu_fc_run(const int8_t* x, const int8_t* w,
 }
 static inline void npu_ew_run(int op, const void* a, int mode_a, const void* b,
                               int mode_b, void* y, int rows, int cols,
-                              const NpuEwQuant& q) {
-  npu_host_ew_run(op, a, mode_a, b, mode_b, y, rows, cols, q);
+                              const NpuEwQuant& q, int ystride = 0,
+                              bool a_trn = false) {
+  npu_host_ew_run(op, a, mode_a, b, mode_b, y, rows, cols, q, ystride, a_trn);
 }
 // copy unit model: for p, r: copy `words` words (byte strides)
 static inline void npu_cp_run(const void* src, void* dst, int words, int rows,
@@ -144,8 +145,12 @@ static inline uint32_t npu_rdcycle() {
   uint32_t c; __asm__ volatile("csrr %0, mcycle" : "=r"(c)); return c;
 }
 
-// Write dirty lines back so the NPU reads what the CPU produced.
+// Write dirty lines back so the NPU reads what the CPU produced. With
+// g_npu_use_fence set, every launch starts with fence.i, which makes the
+// D-cache write back every dirty line (dcache_pro.v clean_all walk), so the
+// per-line clean is redundant and skipped.
 static inline void npu_cbo_clean_range(const void* p, uint32_t n) {
+  if (g_npu_use_fence) return;
   const uint32_t t0 = npu_rdcycle();
   uintptr_t a = (uintptr_t)p & ~(uintptr_t)31u;
   const uintptr_t e = (uintptr_t)p + n;
@@ -165,11 +170,17 @@ static inline void npu_cbo_flush_range(const void* p, uint32_t n) {
     register uintptr_t a0 asm("a0") = a;
     __asm__ volatile(".word 0x0025200F" : "+r"(a0) : : "memory");  // cbo.flush
   }
-  // Every NPU launch flushes its output range last, so this is the final
-  // cache operation before START: fence.i makes the D-cache write back every
-  // dirty line (clean_all), as a safety net for the per-line cbo.clean.
-  if (g_npu_use_fence) __asm__ volatile("fence.i" : : : "memory");
   g_npu_cache_total += npu_rdcycle() - t0;
+}
+
+// Issued right before every START: fence.i writes back all dirty D-cache
+// lines, so the NPU sees everything the CPU wrote (replaces per-line cleans).
+static inline void npu_pre_launch() {
+  if (g_npu_use_fence) {
+    const uint32_t t0 = npu_rdcycle();
+    __asm__ volatile("fence.i" : : : "memory");
+    g_npu_cache_total += npu_rdcycle() - t0;
+  }
 }
 
 extern uint32_t g_npu_fc_calls;
@@ -195,6 +206,7 @@ static inline void npu_mm_launch(const int8_t* x, const int8_t* w,
                                  const int32_t* bias, int8_t* y) {
   NPU_FC_INSN(3, 0, x, w);
   NPU_FC_INSN(3, 2, bias, y);
+  npu_pre_launch();
   NPU_FC_INSN(4, 0, 0, 0);                        // START
   g_npu_fc_last_cycles = NPU_FC_INSN(5, 0, 0, 0);  // WAIT
   g_npu_busy_total += g_npu_fc_last_cycles;
@@ -225,18 +237,24 @@ static inline bool npu_fc_run(const int8_t* x, const int8_t* w,
 
 // Runs one elementwise op over an R x D output (blocking). The caller is
 // responsible for cache maintenance of the operand / output ranges.
+// ystride: output row stride in bytes (0 = cols). a_trn: A is a preloaded
+// block of D rows of R bytes read transposed (element (r, c) = A[c*R + r]).
 static inline void npu_ew_run(int op, const void* a, int mode_a, const void* b,
                               int mode_b, void* y, int rows, int cols,
-                              const NpuEwQuant& q) {
+                              const NpuEwQuant& q, int ystride = 0,
+                              bool a_trn = false) {
   NPU_FC_INSN(3, 16, a, b);
   NPU_FC_INSN(3, 18, y, rows);
-  NPU_FC_INSN(3, 20, cols, op | (mode_a << 4) | (mode_b << 8));
+  NPU_FC_INSN(3, 20, cols,
+              op | (mode_a << 4) | (mode_b << 8) | (a_trn ? 8 : 0));
+  NPU_FC_INSN(3, 43, ystride, 0);
   NPU_FC_INSN(3, 22, q.o1, q.o2);
   NPU_FC_INSN(3, 24, q.ls, q.m1);
   NPU_FC_INSN(3, 26, q.sh1, q.m2);
   NPU_FC_INSN(3, 28, q.sh2, q.mo);
   NPU_FC_INSN(3, 30, q.sho, q.oo);
   NPU_FC_INSN(3, 32, q.amin, q.amax);
+  npu_pre_launch();
   NPU_FC_INSN(6, 0, 0, 0);                         // EW_START
   g_npu_fc_last_cycles = NPU_FC_INSN(5, 0, 0, 0);  // WAIT
   g_npu_busy_total += g_npu_fc_last_cycles;
@@ -253,6 +271,7 @@ static inline void npu_cp_run(const void* src, void* dst, int words, int rows,
   NPU_FC_INSN(3, 38, planes, ss);
   NPU_FC_INSN(3, 40, ds, sp);
   NPU_FC_INSN(3, 42, dp, 0);
+  npu_pre_launch();
   NPU_FC_INSN(7, 0, 0, 0);                         // CP_START
   g_npu_fc_last_cycles = NPU_FC_INSN(5, 0, 0, 0);  // WAIT
   g_npu_busy_total += g_npu_fc_last_cycles;
@@ -272,7 +291,8 @@ static inline bool npu_fc_run(const int8_t*, const int8_t*, const int32_t*,
   return false;
 }
 static inline void npu_ew_run(int, const void*, int, const void*, int, void*,
-                              int, int, const NpuEwQuant&) {}
+                              int, int, const NpuEwQuant&, int = 0,
+                              bool = false) {}
 static inline void npu_cp_run(const void*, void*, int, int, int, int32_t,
                               int32_t, int32_t, int32_t) {}
 

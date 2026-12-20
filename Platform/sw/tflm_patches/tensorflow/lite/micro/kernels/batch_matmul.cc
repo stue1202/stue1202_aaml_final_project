@@ -28,6 +28,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "npu_fc.h"  // AAML final project: matrix-multiply NPU driver
+#include "tensorflow/lite/kernels/internal/reference/aaml_npu_ew.h"
 
 namespace tflite {
 namespace {
@@ -268,6 +269,7 @@ TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
     const int batches = shape.FlatSize() / (rows * cols);
     const int8_t* src = tflite::micro::GetTensorData<int8_t>(&tensor_in);
     int8_t* dst = tflite::micro::GetTensorData<int8_t>(tensor_out);
+    if (AamlEwTranspose2D(src, dst, batches, rows, cols)) return kTfLiteOk;
     if ((cols & 3) == 0 && ((uintptr_t)src & 3) == 0) {
       // word loads (4 consecutive columns of one row) scattered to 4 output
       // rows, in tiles of 32 input rows so source and destination lines

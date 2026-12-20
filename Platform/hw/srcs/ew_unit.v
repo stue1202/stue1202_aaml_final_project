@@ -42,6 +42,8 @@ module ew_unit (
     input      [ 2:0] op,
     input      [ 1:0] mode_a,
     input      [ 1:0] mode_b,
+    input             a_trn,        // A is a preloaded R x D block read transposed
+    input      [15:0] y_stride,     // output row stride in bytes (0: cols)
     input      [31:0] o1, o2, ls, m1, sh1, m2, sh2, mo, sho, oo, amin, amax,
 
     // AXI master (shared port, muxed outside)
@@ -117,7 +119,10 @@ module ew_unit (
     reg [11:0] r;
     reg [31:0] ra_addr, rb_addr, ry_addr;    // current row addresses (FULL)
     reg [ 1:0] off_y;
-    wire a_full = (mode_a == M_FULL);
+    wire a_full = (mode_a == M_FULL) && !a_trn;
+    // transposed A: the whole block (D source rows of R bytes) is preloaded and
+    // element (r, c) is byte c*R + r of it (R*D + 3 <= 4096)
+    wire [13:0] trn_len = rows * cols;
     wire b_full = (mode_b == M_FULL) && (op <= OP_SQD);
 
     function [11:0] vec_len(input [1:0] md);
@@ -137,7 +142,11 @@ module ew_unit (
     wire        issue = (st == S_COMP) && (c != cols);
 
     // s0 -> BRAM read
-    wire [11:0] ia = (mode_a == M_FULL || mode_a == M_COL) ? c : (mode_a == M_ROW) ? r : 12'd0;
+    reg  [11:0] ia_acc;                     // transposed-A index of the next issue
+    wire [11:0] ia_tr = (c == 12'd0) ? r : ia_acc;
+    wire [11:0] ia = a_trn ? ia_tr :
+                     (mode_a == M_FULL || mode_a == M_COL) ? c : (mode_a == M_ROW) ? r : 12'd0;
+    always @(posedge clk) if (issue) ia_acc <= ia_tr + rows;
     wire [11:0] ib = (mode_b == M_FULL || mode_b == M_COL) ? c : (mode_b == M_ROW) ? r : 12'd0;
     wire [12:0] qa = {1'b0, ia} + {11'd0, off_a};
     wire [12:0] qb = {1'b0, ib} + {11'd0, off_b};
@@ -478,7 +487,7 @@ module ew_unit (
                 S_PREA: begin
                     // vector operands are loaded once per run
                     if (!a_full) begin
-                        start_load(2'd0, a_addr, {2'd0, vec_len(mode_a)});
+                        start_load(2'd0, a_addr, a_trn ? trn_len : {2'd0, vec_len(mode_a)});
                         st <= S_LDA;            // reuse LDA, flagged by r == 4095
                         r  <= 12'hFFF;
                     end else begin
@@ -597,7 +606,7 @@ module ew_unit (
                         r       <= r + 12'd1;
                         ra_addr <= ra_addr + {20'd0, cols};
                         rb_addr <= rb_addr + {20'd0, cols};
-                        ry_addr <= ry_addr + {20'd0, cols};
+                        ry_addr <= ry_addr + ((y_stride != 16'd0) ? {16'd0, y_stride} : {20'd0, cols});
                         // next row's loads (mirrors goto_row_start with +cols)
                         if (a_full) begin
                             start_load(2'd0, ra_addr + {20'd0, cols}, {2'd0, cols});

@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
   bool cp = std::ifstream(dir + "/cp_params.txt").good();
   bool ew = !cp && std::ifstream(dir + "/ew_params.txt").good();
   std::vector<uint32_t> p = load_hex(dir + (cp ? "/cp_params.txt" : ew ? "/ew_params.txt" : "/params.txt"));
-  if (p.size() != (cp ? 9u : ew ? 18u : 15u) || mem.size() != expm.size()) fail("bad input files");
+  if (p.size() != (cp ? 9u : ew ? 19u : 15u) || mem.size() != expm.size()) fail("bad input files");
 
   t = new VNPU;
   t->rst_n = 0; t->NPU_start = 0;
@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
   uint32_t npu_cycles = 0;
   for (int run = 0; run < 2 && ew; ++run) {
     for (int i = 0; i < 18; i += 2) cmd(3, 16 + i, p[i], p[i + 1]);
+    cmd(3, 43, p[18], 0);                         // EW_YSTRIDE
     cmd(6, 0, 0, 0);                              // EW_START
     npu_cycles = cmd(5, 0, 0, 0);                 // WAIT
   }
