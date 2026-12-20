@@ -13,6 +13,11 @@
 //   2 MUL    : y = clamp(MBQM((a+o1)*(b+o2), mo, sho) + oo)
 //   3 SQDIFF : y = clamp(MBQM((T1[a]-T2[b])^2, mo, sho) + oo)
 //   4 ROWSUM : Y32[r] = sum_c A[r*D + c]            (int32, A must be FULL)
+//   5 SM1    : softmax pass 1, A FULL, B -> 256-word table T (TFLM acc table)
+//              Y32[2r] = sum_c T[max_r - A[r][c]], Y32[2r+1] = max_r
+//   6 SM2    : softmax pass 2, A FULL, B -> [256-word exp table E][R x 2 words
+//              {scale_r, max_r << 8 | exponent_r}],
+//              y = clamp(MBQM(E[max_r - a], scale_r, -exponent_r) + oo)
 // with T1[v] = MBQM((v+o1) << ls, m1, sh1), T2[v] = MBQM((v+o2) << ls, m2, sh2)
 // (TFLM's MultiplyByQuantizedMultiplierSmallerThanOneExp for shift <= 0).
 // T1/T2 depend on one int8 value only, so they are generated once per run
@@ -21,7 +26,7 @@
 // Processing is row by row: load the FULL operand rows (raw words, the byte
 // offset is applied when reading), stream the D elements through the pipeline
 // at one element per cycle, then write the output row with byte strobes.
-// Limits: 1 <= D <= 2048, R <= 4095 (ROW operands: R <= 2048).
+// Limits: 1 <= D <= 2048, R <= 4095 (ROW operands: R <= 2048, SM2: R <= 1024).
 // -----------------------------------------------------------------------------
 module ew_unit (
     input             clk,
@@ -58,15 +63,19 @@ module ew_unit (
     input             wready,
     input             bvalid
 );
-    localparam OP_ADD = 3'd0, OP_SUB = 3'd1, OP_MUL = 3'd2, OP_SQD = 3'd3, OP_SUM = 3'd4;
+    localparam OP_ADD = 3'd0, OP_SUB = 3'd1, OP_MUL = 3'd2, OP_SQD = 3'd3, OP_SUM = 3'd4,
+               OP_SM1 = 3'd5, OP_SM2 = 3'd6;
     localparam M_FULL = 2'd0, M_ROW = 2'd1, M_COL = 2'd2, M_SCL = 2'd3;
 
-    localparam S_IDLE = 4'd0,  S_TBL1 = 4'd1, S_TBL2 = 4'd2, S_TBLW = 4'd3,
-               S_PREA = 4'd4,  S_PREB = 4'd5, S_LDA  = 4'd6, S_LDB  = 4'd7,
-               S_COMP = 4'd8,  S_CWT  = 4'd9, S_WROW = 4'd10, S_WAW = 4'd11,
-               S_WRD  = 4'd12, S_WW   = 4'd13, S_NEXT = 4'd14, S_DONE = 4'd15;
+    localparam S_IDLE = 5'd0,  S_TBL1 = 5'd1, S_TBL2 = 5'd2, S_TBLW = 5'd3,
+               S_PREA = 5'd4,  S_PREB = 5'd5, S_LDA  = 5'd6, S_LDB  = 5'd7,
+               S_COMP = 5'd8,  S_CWT  = 5'd9, S_WROW = 5'd10, S_WAW = 5'd11,
+               S_WRD  = 5'd12, S_WW   = 5'd13, S_NEXT = 5'd14, S_DONE = 5'd15,
+               S_TLD  = 5'd16, S_PLD  = 5'd17, S_PRM  = 5'd18, S_PRM2 = 5'd19,
+               S_PRM3 = 5'd20;
 
-    reg [3:0] st;
+    reg [4:0] st;
+    wire is_sm = (op == OP_SM1) || (op == OP_SM2);
     reg       tbl_hold2;                // which table the draining phase fills
     wire use_tbl = (op == OP_ADD) || (op == OP_SUB) || (op == OP_SQD);
 
@@ -76,25 +85,30 @@ module ew_unit (
     (* ram_style = "block" *) reg [31:0] buf_a [0:1023];
     (* ram_style = "block" *) reg [31:0] buf_b [0:1023];
     reg [1:0] off_a, off_b;                 // byte offset of buffer contents
+    (* ram_style = "block" *) reg [31:0] pbuf [0:2047];   // SM2 row parameters
+    reg  [10:0] pb_ra;
+    reg  [31:0] pb_rd;
+    always @(posedge clk) pb_rd <= pbuf[pb_ra];
 
     // ------------------------------------------------------------------
     // loader : reads ld_len bytes from ld_addr into buf_a / buf_b
     // ------------------------------------------------------------------
-    reg        ld_tgt_b;
+    reg [ 1:0] ld_tgt;                      // 0 buf_a, 1 buf_b, 2 table, 3 params
     reg [31:0] ld_rq_addr;                  // next word-aligned request address
-    reg [10:0] ld_rq_left, ld_rv_left;      // raw words to request / receive
-    reg [ 9:0] ld_widx;
+    reg [12:0] ld_rq_left, ld_rv_left;      // raw words to request / receive
+    reg [11:0] ld_widx;
     reg [ 1:0] ld_out;                      // AR bursts issued, RLAST not received
     wire [10:0] ld_to4k = 11'd1024 - {1'b0, ld_rq_addr[11:2]};
-    wire [10:0] ld_bla  = (ld_rq_left < 11'd64) ? ld_rq_left : 11'd64;
-    wire [10:0] ld_blen = (ld_bla > ld_to4k) ? ld_to4k : ld_bla;
-    wire        ld_act  = (st == S_LDA) || (st == S_LDB);
+    wire [12:0] ld_bla  = (ld_rq_left < 13'd64) ? ld_rq_left : 13'd64;
+    wire [12:0] ld_blen = (ld_bla > {2'd0, ld_to4k}) ? {2'd0, ld_to4k} : ld_bla;
+    wire        ld_act  = (st == S_LDA) || (st == S_LDB) || (st == S_TLD) || (st == S_PLD);
     wire        ld_beat = ld_act && rvalid;
-    wire        ld_done = ld_act && (ld_rv_left == 11'd0) && !arvalid;
+    wire        ld_done = ld_act && (ld_rv_left == 13'd0) && !arvalid;
 
     always @(posedge clk) begin
-        if (ld_beat && !ld_tgt_b) buf_a[ld_widx] <= rdata;
-        if (ld_beat &&  ld_tgt_b) buf_b[ld_widx] <= rdata;
+        if (ld_beat && ld_tgt == 2'd0) buf_a[ld_widx[9:0]] <= rdata;
+        if (ld_beat && ld_tgt == 2'd1) buf_b[ld_widx[9:0]] <= rdata;
+        if (ld_beat && ld_tgt == 2'd3) pbuf[ld_widx[10:0]] <= rdata;
     end
 
     // ------------------------------------------------------------------
@@ -104,7 +118,7 @@ module ew_unit (
     reg [31:0] ra_addr, rb_addr, ry_addr;    // current row addresses (FULL)
     reg [ 1:0] off_y;
     wire a_full = (mode_a == M_FULL);
-    wire b_full = (mode_b == M_FULL) && (op != OP_SUM);
+    wire b_full = (mode_b == M_FULL) && (op <= OP_SQD);
 
     function [11:0] vec_len(input [1:0] md);
         case (md)
@@ -159,13 +173,23 @@ module ew_unit (
     // input tables (distributed RAM, async read)
     (* ram_style = "distributed" *) reg [31:0] tbl1 [0:255];
     (* ram_style = "distributed" *) reg [31:0] tbl2 [0:255];
-    wire [31:0] t1v = tbl1[x2 ^ 8'h80];
-    wire [31:0] t2v = tbl2[y2 ^ 8'h80];
+    // softmax state
+    reg  signed [7:0]  smax;                 // SM1: running row max
+    reg  signed [31:0] ssum;                 // SM1: sum of table entries
+    reg                pass_b;               // SM1: second pass over the row
+    reg  [31:0]        row_scale;            // SM2 row parameters
+    reg  [ 7:0]        row_exp;
+    reg  signed [7:0]  row_max;
+    wire [ 7:0] d_sm1 = smax - x2;           // 0..255 (max - x)
+    wire [ 7:0] d_sm2 = row_max - x2;
+    wire [31:0] t1v = tbl1[(op == OP_SM1) ? d_sm1 : (x2 ^ 8'h80)];
+    wire [31:0] t2v = tbl2[(op == OP_SM2) ? d_sm2 : (y2 ^ 8'h80)];
 
     // s2 : table lookup / offsets
     reg signed [31:0] sv3, mx3, my3;
     always @(posedge clk) begin
-        sv3 <= (op == OP_ADD) ? ($signed(t1v) + $signed(t2v)) : ($signed(t1v) - $signed(t2v));
+        sv3 <= (op == OP_ADD) ? ($signed(t1v) + $signed(t2v)) :
+               (op == OP_SM2) ? $signed(t2v) : ($signed(t1v) - $signed(t2v));
         mx3 <= $signed({{24{x2[7]}}, x2}) + $signed(o1);
         my3 <= $signed({{24{y2[7]}}, y2}) + $signed(o2);
         c3  <= c2;
@@ -198,6 +222,15 @@ module ew_unit (
         if (st == S_PREA || st == S_LDA) rsum <= 32'sd0;
         else if (v2 && op == OP_SUM) rsum <= rsum + $signed({{24{x2[7]}}, x2});
     end
+    always @(posedge clk) begin
+        if (st == S_LDA) begin
+            smax <= -8'sd128;
+            ssum <= 32'sd0;
+        end else if (v2 && op == OP_SM1) begin
+            if (!pass_b) smax <= ($signed(x2) > smax) ? $signed(x2) : smax;
+            else         ssum <= ssum + $signed(t1v);
+        end
+    end
 
     // ------------------------------------------------------------------
     // requantiser : table generation and outputs
@@ -208,12 +241,15 @@ module ew_unit (
                              $signed(tbl_phase2 ? o2 : o1);
     wire        [31:0] tx  = tv << ls[4:0];
     wire [31:0] rq_mult  = (st == S_TBL1) ? m1  : (st == S_TBL2) ? m2  :
-                           (st == S_TBLW) ? (tbl_hold2 ? m2 : m1) : mo;
+                           (st == S_TBLW) ? (tbl_hold2 ? m2 : m1) :
+                           (op == OP_SM2) ? row_scale : mo;
     wire [31:0] rq_shift = (st == S_TBL1) ? sh1 : (st == S_TBL2) ? sh2 :
-                           (st == S_TBLW) ? (tbl_hold2 ? sh2 : sh1) : sho;
+                           (st == S_TBLW) ? (tbl_hold2 ? sh2 : sh1) :
+                           (op == OP_SM2) ? (32'd0 - {24'd0, row_exp}) : sho;
 
-    wire        rq_in_v   = tbl_issue || (v5 && op != OP_SUM);
-    wire [31:0] rq_in_acc = tbl_issue ? tx : ((op == OP_ADD || op == OP_SUB) ? sv5 : p5);
+    wire        rq_in_v   = tbl_issue || (v5 && op != OP_SUM && op != OP_SM1);
+    wire [31:0] rq_in_acc = tbl_issue ? tx :
+                            ((op == OP_ADD || op == OP_SUB || op == OP_SM2) ? sv5 : p5);
     // tag = {is_table, table2, index[11:0]}
     wire [13:0] rq_in_tag = tbl_issue ? {1'b1, tbl_phase2, 4'd0, t_i[7:0]} : {2'b00, c5};
     wire        rq_v;
@@ -239,9 +275,16 @@ module ew_unit (
         .o_raw  (rq_raw)
     );
 
+    // single write port per table (required for distributed RAM inference):
+    // requantiser-generated tables (ADD/SUB/SQD) or memory-loaded softmax tables
+    wire        tw_ld  = ld_beat && ld_tgt == 2'd2;
+    wire        tw1_en = tw_ld ? (op == OP_SM1) : (rq_v && rq_tag[13] && !rq_tag[12]);
+    wire        tw2_en = tw_ld ? (op == OP_SM2) : (rq_v && rq_tag[13] &&  rq_tag[12]);
+    wire [7:0]  tw_a   = tw_ld ? ld_widx[7:0] : rq_tag[7:0];
+    wire [31:0] tw_d   = tw_ld ? rdata : rq_raw;
     always @(posedge clk) begin
-        if (rq_v && rq_tag[13] && !rq_tag[12]) tbl1[rq_tag[7:0]] <= rq_raw;
-        if (rq_v && rq_tag[13] &&  rq_tag[12]) tbl2[rq_tag[7:0]] <= rq_raw;
+        if (tw1_en) tbl1[tw_a] <= tw_d;
+        if (tw2_en) tbl2[tw_a] <= tw_d;
     end
 
     // output row buffer (bytes pre-rotated by the row's destination offset)
@@ -273,33 +316,40 @@ module ew_unit (
     wire [ 3:0] strb_f  = (wr_j == 10'd0) ? (4'b1111 << off_y) : 4'b1111;
     wire [ 3:0] strb_l  = (wr_j != row_words - 10'd1) ? 4'b1111 :
                           (row_e == 2'd0) ? 4'b1111 : ((4'b0001 << row_e) - 4'b0001);
+    // strobe of the following beat (never the first word of the row)
+    wire [ 9:0] wj_n    = wr_j + 10'd1;
+    wire [ 3:0] strb_n  = (wj_n != row_words - 10'd1) ? 4'b1111 :
+                          (row_e == 2'd0) ? 4'b1111 : ((4'b0001 << row_e) - 4'b0001);
     wire        aw_fire = awvalid && awready;
+    wire        w_fire  = (st == S_WW) && wready;
 
-    always @(*) ob_ra = wr_j;
-    // ob_rd is read in S_WRD and stays stable during S_WW (wr_j unchanged)
-    assign wdata = (op == OP_SUM) ? rsum : ob_rd;
+    // one beat per cycle: on a W handshake the next word is fetched, so ob_rd
+    // holds obuf[wr_j] whenever wvalid is high
+    always @(*) ob_ra = w_fire ? wj_n : wr_j;
+    assign wdata = (op == OP_SUM) ? rsum :
+                   (op == OP_SM1) ? ((wr_j == 10'd0) ? ssum : {{24{smax[7]}}, smax}) : ob_rd;
 
     // ------------------------------------------------------------------
     // main FSM
     // ------------------------------------------------------------------
     // raw 32-bit words covering len bytes that start at byte offset o
-    function [10:0] raw_words(input [1:0] o, input [11:0] len);
-        reg [13:0] t;
+    function [12:0] raw_words(input [1:0] o, input [13:0] len);
+        reg [15:0] t;
         begin
-            t = {12'd0, o} + {2'd0, len} + 14'd3;
-            raw_words = t[12:2];
+            t = {14'd0, o} + {2'd0, len} + 16'd3;
+            raw_words = t[14:2];
         end
     endfunction
 
-    task start_load(input tgt_b, input [31:0] addr, input [11:0] len);
+    task start_load(input [1:0] tgt, input [31:0] addr, input [13:0] len);
         begin
-            ld_tgt_b   <= tgt_b;
+            ld_tgt     <= tgt;
             ld_rq_addr <= {addr[31:2], 2'b00};
             ld_rq_left <= raw_words(addr[1:0], len);
             ld_rv_left <= raw_words(addr[1:0], len);
-            ld_widx    <= 10'd0;
-            if (tgt_b) off_b <= addr[1:0];
-            else       off_a <= addr[1:0];
+            ld_widx    <= 12'd0;
+            if (tgt == 2'd1) off_b <= addr[1:0];
+            if (tgt == 2'd0) off_a <= addr[1:0];
         end
     endtask
 
@@ -307,10 +357,10 @@ module ew_unit (
     task goto_row_start;
         begin
             if (a_full) begin
-                start_load(1'b0, ra_addr, cols);
+                start_load(2'd0, ra_addr, {2'd0, cols});
                 st <= S_LDA;
             end else if (b_full) begin
-                start_load(1'b1, rb_addr, cols);
+                start_load(2'd1, rb_addr, {2'd0, cols});
                 st <= S_LDB;
             end else begin
                 c <= 12'd0; n_out <= 12'd0;
@@ -325,8 +375,9 @@ module ew_unit (
             arvalid <= 1'b0; araddr <= 32'd0; arlen <= 8'd0;
             awvalid <= 1'b0; awaddr <= 32'd0; awlen <= 8'd0;
             wvalid <= 1'b0; wstrb <= 4'b1111; wlast <= 1'b0;
-            ld_tgt_b <= 1'b0; ld_rq_addr <= 32'd0; ld_rq_left <= 11'd0; ld_rv_left <= 11'd0;
-            ld_widx <= 10'd0; ld_out <= 2'd0; off_a <= 2'd0; off_b <= 2'd0;
+            ld_tgt <= 2'd0; ld_rq_addr <= 32'd0; ld_rq_left <= 13'd0; ld_rv_left <= 13'd0;
+            ld_widx <= 12'd0; ld_out <= 2'd0; off_a <= 2'd0; off_b <= 2'd0;
+            pass_b <= 1'b0; pb_ra <= 11'd0; row_scale <= 32'd0; row_exp <= 8'd0; row_max <= 8'sd0;
             r <= 12'd0; ra_addr <= 32'd0; rb_addr <= 32'd0; ry_addr <= 32'd0; off_y <= 2'd0;
             c <= 12'd0; n_out <= 12'd0; t_i <= 9'd0; tbl_hold2 <= 1'b0;
             wr_addr <= 32'd0; wr_j <= 10'd0; row_words <= 10'd0; row_left <= 10'd0;
@@ -338,18 +389,18 @@ module ew_unit (
             // ---------------- loader (active in S_PRE*/S_LD*) ----------------
             if (arvalid && arready) arvalid <= 1'b0;
             // at most 2 outstanding reads / writes (SmartConnect port limit)
-            ld_out <= ld_out + ((ld_act && !arvalid && ld_rq_left != 11'd0 && ld_out < 2'd2) ? 2'd1 : 2'd0)
+            ld_out <= ld_out + ((ld_act && !arvalid && ld_rq_left != 13'd0 && ld_out < 2'd2) ? 2'd1 : 2'd0)
                              - ((ld_beat && rlast) ? 2'd1 : 2'd0);
-            if (ld_act && !arvalid && ld_rq_left != 11'd0 && ld_out < 2'd2) begin
+            if (ld_act && !arvalid && ld_rq_left != 13'd0 && ld_out < 2'd2) begin
                 arvalid    <= 1'b1;
                 araddr     <= ld_rq_addr;
                 arlen      <= ld_blen[7:0] - 8'd1;
-                ld_rq_addr <= ld_rq_addr + {19'd0, ld_blen, 2'b00};
+                ld_rq_addr <= ld_rq_addr + {17'd0, ld_blen, 2'b00};
                 ld_rq_left <= ld_rq_left - ld_blen;
             end
             if (ld_beat) begin
-                ld_widx    <= ld_widx + 10'd1;
-                ld_rv_left <= ld_rv_left - 11'd1;
+                ld_widx    <= ld_widx + 12'd1;
+                ld_rv_left <= ld_rv_left - 13'd1;
             end
 
             case (st)
@@ -360,7 +411,41 @@ module ew_unit (
                     rb_addr <= b_addr;
                     ry_addr <= y_addr;
                     t_i     <= 9'd0;
-                    st      <= use_tbl ? S_TBL1 : S_PREA;
+                    if (is_sm) begin
+                        start_load(2'd2, b_addr, 14'd1024);   // 256-word table
+                        st <= S_TLD;
+                    end else begin
+                        st <= use_tbl ? S_TBL1 : S_PREA;
+                    end
+                end
+                S_TLD: if (ld_done) begin
+                    if (op == OP_SM2) begin
+                        start_load(2'd3, b_addr + 32'd1024, {rows[10:0], 3'b000});
+                        st <= S_PLD;
+                    end else begin
+                        r <= 12'd0;
+                        start_load(2'd0, ra_addr, {2'd0, cols});
+                        st <= S_LDA;
+                    end
+                end
+                S_PLD: if (ld_done) begin
+                    r <= 12'd0;
+                    start_load(2'd0, ra_addr, {2'd0, cols});
+                    st <= S_LDA;
+                end
+                S_PRM: begin                    // fetch {scale, max|exp} of row r
+                    pb_ra <= {r[9:0], 1'b1};
+                    st    <= S_PRM2;
+                end
+                S_PRM2: begin
+                    row_scale <= pb_rd;         // pbuf[2r]
+                    st        <= S_PRM3;
+                end
+                S_PRM3: begin
+                    row_exp <= pb_rd[7:0];      // pbuf[2r+1]
+                    row_max <= pb_rd[15:8];
+                    c <= 12'd0; n_out <= 12'd0;
+                    st <= S_COMP;
                 end
                 S_TBL1: begin
                     t_i <= t_i + 9'd1;
@@ -393,7 +478,7 @@ module ew_unit (
                 S_PREA: begin
                     // vector operands are loaded once per run
                     if (!a_full) begin
-                        start_load(1'b0, a_addr, vec_len(mode_a));
+                        start_load(2'd0, a_addr, {2'd0, vec_len(mode_a)});
                         st <= S_LDA;            // reuse LDA, flagged by r == 4095
                         r  <= 12'hFFF;
                     end else begin
@@ -402,7 +487,7 @@ module ew_unit (
                 end
                 S_PREB: begin
                     if (!b_full && op != OP_SUM) begin
-                        start_load(1'b1, b_addr, vec_len(mode_b));
+                        start_load(2'd1, b_addr, {2'd0, vec_len(mode_b)});
                         st <= S_LDB;
                         r  <= 12'hFFE;
                     end else begin
@@ -411,10 +496,14 @@ module ew_unit (
                     end
                 end
                 S_LDA: if (ld_done) begin
+                    pass_b <= 1'b0;
                     if (r == 12'hFFF) begin     // finished the A vector preload
                         st <= S_PREB;
+                    end else if (op == OP_SM2) begin
+                        pb_ra <= {r[9:0], 1'b0};
+                        st    <= S_PRM;
                     end else if (b_full) begin
-                        start_load(1'b1, rb_addr, cols);
+                        start_load(2'd1, rb_addr, {2'd0, cols});
                         st <= S_LDB;
                     end else begin
                         c <= 12'd0; n_out <= 12'd0;
@@ -445,6 +534,20 @@ module ew_unit (
                             wr_j      <= 10'd0;
                             st        <= S_WAW;
                         end
+                    end else if (op == OP_SM1) begin
+                        if (!v1 && !v2 && !v3) begin
+                            if (!pass_b) begin  // max known: second pass sums the table
+                                pass_b <= 1'b1;
+                                c      <= 12'd0;
+                                st     <= S_COMP;
+                            end else begin      // write {sum, max}
+                                wr_addr   <= y_addr + {17'd0, r, 3'b000};
+                                row_words <= 10'd2;
+                                row_left  <= 10'd2;
+                                wr_j      <= 10'd0;
+                                st        <= S_WAW;
+                            end
+                        end
                     end else begin
                         if (n_out == cols) begin
                             wr_addr   <= {ry_addr[31:2], 2'b00};
@@ -469,20 +572,22 @@ module ew_unit (
                 S_WRD: begin
                     wvalid <= 1'b1;
                     wlast  <= (beat_left == 7'd1);
-                    wstrb  <= (op == OP_SUM) ? 4'b1111 : (strb_f & strb_l);
+                    wstrb  <= (op == OP_SUM || op == OP_SM1) ? 4'b1111 : (strb_f & strb_l);
                     st <= S_WW;
                 end
                 S_WW: begin
                     if (wready) begin
-                        wvalid    <= 1'b0;
-                        wr_j      <= wr_j + 10'd1;
+                        wr_j      <= wj_n;
                         wr_addr   <= wr_addr + 32'd4;
                         row_left  <= row_left - 10'd1;
                         beat_left <= beat_left - 7'd1;
-                        if (beat_left == 7'd1)
-                            st <= (row_left == 10'd1) ? S_NEXT : S_WAW;
-                        else
-                            st <= S_WRD;
+                        if (beat_left == 7'd1) begin
+                            wvalid <= 1'b0;
+                            st     <= (row_left == 10'd1) ? S_NEXT : S_WAW;
+                        end else begin
+                            wlast <= (beat_left == 7'd2);
+                            wstrb <= (op == OP_SUM || op == OP_SM1) ? 4'b1111 : strb_n;
+                        end
                     end
                 end
                 S_NEXT: begin
@@ -495,10 +600,10 @@ module ew_unit (
                         ry_addr <= ry_addr + {20'd0, cols};
                         // next row's loads (mirrors goto_row_start with +cols)
                         if (a_full) begin
-                            start_load(1'b0, ra_addr + {20'd0, cols}, cols);
+                            start_load(2'd0, ra_addr + {20'd0, cols}, {2'd0, cols});
                             st <= S_LDA;
                         end else if (b_full) begin
-                            start_load(1'b1, rb_addr + {20'd0, cols}, cols);
+                            start_load(2'd1, rb_addr + {20'd0, cols}, {2'd0, cols});
                             st <= S_LDB;
                         end else begin
                             c <= 12'd0; n_out <= 12'd0;

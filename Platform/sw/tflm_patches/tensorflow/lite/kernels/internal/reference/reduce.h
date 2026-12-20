@@ -25,6 +25,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/internal/reference/aaml_npu_ew.h"
+#include "tensorflow/lite/kernels/internal/reference/aaml_mean.h"
 
 // Check if the reduction at index is the first one along the dimensions given
 // in axis.
@@ -221,6 +222,10 @@ inline bool Mean(const T* input_data, const int* input_dims,
                  const int* axis, const int num_axis_dimensions, bool keep_dims,
                  int* temp_index, int* resolved_axis, U* temp_sum) {
   ruy::profiler::ScopeLabel label("Mean");
+#if NPU_FC_AVAILABLE && !defined(NPU_FC_HOST)
+  const uint32_t aaml_t0 = npu_rdcycle();
+  g_aaml_dbg[4]++;
+#endif
   // Reset output data.
   size_t num_outputs = 1;
   for (int idx = 0; idx < output_num_dims; ++idx) {
@@ -290,6 +295,9 @@ inline bool Mean(const T* input_data, const int* input_dims,
           static_cast<T>(temp_sum[idx] / static_cast<U>(num_elements_in_axis));
     }
   }
+#if NPU_FC_AVAILABLE && !defined(NPU_FC_HOST)
+  g_aaml_dbg[5] += npu_rdcycle() - aaml_t0;
+#endif
   return true;
 }
 
@@ -409,6 +417,10 @@ inline bool QuantizedMeanOrSum(const T* input_data, int32_t input_zero_point,
                                const int num_axis_dimensions, bool keep_dims,
                                int* temp_index, int* resolved_axis, U* temp_sum,
                                bool compute_sum) {
+#if NPU_FC_AVAILABLE && !defined(NPU_FC_HOST)
+  const uint32_t aaml_t0 = npu_rdcycle();
+  g_aaml_dbg[0]++;
+#endif
   const bool uint8_case = std::is_same<T, uint8_t>::value;
   const bool int16_case = std::is_same<T, int16_t>::value;
   if (uint8_case) {
@@ -502,6 +514,20 @@ inline bool QuantizedMeanOrSum(const T* input_data, int32_t input_zero_point,
       }
     } else {
       const float bias = -input_zero_point * scale;
+      // AAML: integer evaluation of the float formula below (bit-exact)
+#if NPU_FC_AVAILABLE && !defined(NPU_FC_HOST)
+      const uint32_t aaml_t1 = npu_rdcycle();
+#endif
+      if (aaml_mean::MeanRequant<T, U>(temp_sum, num_outputs,
+                                       num_elements_in_axis, scale, bias,
+                                       output_zero_point, output_data)) {
+#if NPU_FC_AVAILABLE && !defined(NPU_FC_HOST)
+        g_aaml_dbg[1]++;
+        g_aaml_dbg[2] += npu_rdcycle() - aaml_t1;
+        g_aaml_dbg[3] += npu_rdcycle() - aaml_t0;
+#endif
+        return true;
+      }
       for (size_t idx = 0; idx < num_outputs; ++idx) {
         float float_mean = static_cast<float>(temp_sum[idx]) /
                            static_cast<float>(num_elements_in_axis);

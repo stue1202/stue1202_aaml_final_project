@@ -42,9 +42,12 @@
 //                         21 EW_CTRL {mode_b[9:8], mode_a[5:4], op[2:0]}
 //                         22 o1 23 o2 24 ls 25 m1 26 sh1 27 m2 28 sh2
 //                         29 mo 30 sho 31 oo 32 amin 33 amax  (see ew_unit.v)
+//                         34 CP_SRC 35 CP_DST 36 words 37 rows 38 planes
+//                         39 sstride 40 dstride 41 splane 42 dplane (cp_unit.v)
 //   funct3 4 : START    launch a matrix-multiply run (returns immediately)
 //   funct3 5 : WAIT     block until all runs are finished, NPU_out = cycles
 //   funct3 6 : EW_START launch an elementwise / row-sum run
+//   funct3 7 : CP_START launch a strided word copy (cp_unit)
 //////////////////////////////////////////////////////////////////////////////////
 module NPU (
     input clk,
@@ -142,6 +145,8 @@ module NPU (
     reg [31:0] e_a, e_b, e_y;
     reg [11:0] e_rows, e_cols;
     reg [ 9:0] e_ctrl;
+    reg [31:0] k_src, k_dst, k_ss, k_ds, k_sp, k_dp;     // copy unit
+    reg [15:0] k_words, k_rows, k_planes;
     reg [31:0] e_o1, e_o2, e_ls, e_m1, e_sh1, e_m2, e_sh2, e_mo, e_sho, e_oo, e_amin, e_amax;
 
     task cfg_wr(input [5:0] idx, input [31:0] v);
@@ -179,6 +184,15 @@ module NPU (
             6'd31: e_oo     <= v;
             6'd32: e_amin   <= v;
             6'd33: e_amax   <= v;
+            6'd34: k_src    <= v;
+            6'd35: k_dst    <= v;
+            6'd36: k_words  <= v[15:0];
+            6'd37: k_rows   <= v[15:0];
+            6'd38: k_planes <= v[15:0];
+            6'd39: k_ss     <= v;
+            6'd40: k_ds     <= v;
+            6'd41: k_sp     <= v;
+            6'd42: k_dp     <= v;
             default: ;
         endcase
     endtask
@@ -207,7 +221,7 @@ module NPU (
     // command FSM
     // ------------------------------------------------------------------
     localparam F3_COMPUTE = 3'd0, F3_RD = 3'd1, F3_WR = 3'd2, F3_CFG = 3'd3,
-               F3_START   = 3'd4, F3_WAIT = 3'd5, F3_EW = 3'd6;
+               F3_START   = 3'd4, F3_WAIT = 3'd5, F3_EW = 3'd6, F3_CP = 3'd7;
     localparam CS_IDLE = 2'd0, CS_WAIT = 2'd1, CS_DBG = 2'd2;
 
     wire [2:0] f3 = funct3_i[2:0];
@@ -220,7 +234,9 @@ module NPU (
     wire        run_finish;
     reg         dbg_go_rd, dbg_go_wr;
     reg         ew_go, ew_running;
-    wire        ew_busy;
+    reg         cp_go, cp_sel;           // copy unit uses the elementwise AXI slot
+    wire        ew_busy_u, cp_busy;
+    wire        ew_busy = ew_busy_u | cp_busy;
     reg         ew_busy_d;
     wire        dbg_done;
     wire [31:0] dbg_rdata;
@@ -238,6 +254,8 @@ module NPU (
             ew_go      <= 1'b0;
             ew_running <= 1'b0;
             ew_busy_d  <= 1'b0;
+            cp_go      <= 1'b0;
+            cp_sel     <= 1'b0;
             c_x <= 32'd0; c_w <= 32'd0; c_b <= 32'd0; c_y <= 32'd0;
             c_m <= 8'd1;  c_k <= 12'd4; c_n <= 12'd4;
             c_inoff <= 32'd0; c_outoff <= 32'd0; c_mult <= 32'd0; c_shift <= 32'd0;
@@ -248,6 +266,7 @@ module NPU (
             dbg_go_rd <= 1'b0;
             dbg_go_wr <= 1'b0;
             ew_go     <= 1'b0;
+            cp_go     <= 1'b0;
             ew_busy_d <= ew_busy;
 
             if (running || ew_running) run_cycles <= run_cycles + 32'd1;
@@ -277,6 +296,15 @@ module NPU (
                         F3_EW: begin
                             ew_running <= 1'b1;
                             ew_go      <= 1'b1;
+                            cp_sel     <= 1'b0;
+                            run_cycles <= 32'd0;
+                            NPU_out    <= 32'd0;
+                            NPU_done   <= 1'b1;
+                        end
+                        F3_CP: begin
+                            ew_running <= 1'b1;
+                            cp_go      <= 1'b1;
+                            cp_sel     <= 1'b1;
                             run_cycles <= 32'd0;
                             NPU_out    <= 32'd0;
                             NPU_done   <= 1'b1;
@@ -1037,16 +1065,47 @@ module NPU (
     // ------------------------------------------------------------------
     // elementwise / row-sum unit
     // ------------------------------------------------------------------
-    wire        e_arv, e_awv, e_wv, e_wlast;
-    wire [31:0] e_ara, e_awa, e_wd;
-    wire [ 7:0] e_arl, e_awl;
-    wire [ 3:0] e_ws;
+    wire        u_arv, u_awv, u_wv, u_wlast;
+    wire [31:0] u_ara, u_awa, u_wd;
+    wire [ 7:0] u_arl, u_awl;
+    wire [ 3:0] u_ws;
+    wire        k_arv, k_awv, k_wv, k_wlast;
+    wire [31:0] k_ara, k_awa, k_wd;
+    wire [ 7:0] k_arl, k_awl;
+    wire [ 3:0] k_ws;
+    wire        e_arv   = cp_sel ? k_arv   : u_arv;
+    wire        e_awv   = cp_sel ? k_awv   : u_awv;
+    wire        e_wv    = cp_sel ? k_wv    : u_wv;
+    wire        e_wlast = cp_sel ? k_wlast : u_wlast;
+    wire [31:0] e_ara   = cp_sel ? k_ara   : u_ara;
+    wire [31:0] e_awa   = cp_sel ? k_awa   : u_awa;
+    wire [31:0] e_wd    = cp_sel ? k_wd    : u_wd;
+    wire [ 7:0] e_arl   = cp_sel ? k_arl   : u_arl;
+    wire [ 7:0] e_awl   = cp_sel ? k_awl   : u_awl;
+    wire [ 3:0] e_ws    = cp_sel ? k_ws    : u_ws;
+    wire        ew_ch   = ew_running && !cp_sel;
+    wire        cp_ch   = ew_running &&  cp_sel;
+
+    cp_unit u_cp (
+        .clk    (clk),
+        .rst_n  (rst_n),
+        .go     (cp_go),
+        .busy   (cp_busy),
+        .src (k_src), .dst (k_dst), .words (k_words), .rows (k_rows), .planes (k_planes),
+        .sstride (k_ss), .dstride (k_ds), .splane (k_sp), .dplane (k_dp),
+        .arvalid(k_arv), .araddr(k_ara), .arlen(k_arl), .arready(M_AXI_ARREADY && cp_ch),
+        .rvalid (M_AXI_RVALID && cp_ch), .rdata(M_AXI_RDATA), .rlast(M_AXI_RLAST),
+        .awvalid(k_awv), .awaddr(k_awa), .awlen(k_awl), .awready(M_AXI_AWREADY && cp_ch),
+        .wvalid (k_wv), .wdata(k_wd), .wstrb(k_ws), .wlast(k_wlast),
+        .wready (M_AXI_WREADY && cp_ch),
+        .bvalid (M_AXI_BVALID && cp_ch)
+    );
 
     ew_unit u_ew (
         .clk    (clk),
         .rst_n  (rst_n),
         .go     (ew_go),
-        .busy   (ew_busy),
+        .busy   (ew_busy_u),
         .a_addr (e_a),
         .b_addr (e_b),
         .y_addr (e_y),
@@ -1058,12 +1117,12 @@ module NPU (
         .o1 (e_o1), .o2 (e_o2), .ls (e_ls), .m1 (e_m1), .sh1 (e_sh1),
         .m2 (e_m2), .sh2 (e_sh2), .mo (e_mo), .sho (e_sho), .oo (e_oo),
         .amin (e_amin), .amax (e_amax),
-        .arvalid(e_arv), .araddr(e_ara), .arlen(e_arl), .arready(M_AXI_ARREADY && ew_running),
-        .rvalid (M_AXI_RVALID && ew_running), .rdata(M_AXI_RDATA), .rlast(M_AXI_RLAST),
-        .awvalid(e_awv), .awaddr(e_awa), .awlen(e_awl), .awready(M_AXI_AWREADY && ew_running),
-        .wvalid (e_wv), .wdata(e_wd), .wstrb(e_ws), .wlast(e_wlast),
-        .wready (M_AXI_WREADY && ew_running),
-        .bvalid (M_AXI_BVALID && ew_running)
+        .arvalid(u_arv), .araddr(u_ara), .arlen(u_arl), .arready(M_AXI_ARREADY && ew_ch),
+        .rvalid (M_AXI_RVALID && ew_ch), .rdata(M_AXI_RDATA), .rlast(M_AXI_RLAST),
+        .awvalid(u_awv), .awaddr(u_awa), .awlen(u_awl), .awready(M_AXI_AWREADY && ew_ch),
+        .wvalid (u_wv), .wdata(u_wd), .wstrb(u_ws), .wlast(u_wlast),
+        .wready (M_AXI_WREADY && ew_ch),
+        .bvalid (M_AXI_BVALID && ew_ch)
     );
 
     // ------------------------------------------------------------------

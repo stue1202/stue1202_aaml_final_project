@@ -19,5 +19,15 @@ g++ "${CXXFLAGS[@]}" "$P/sw/host_tests/lut_test.cc" \
 g++ "${CXXFLAGS[@]}" "$P/sw/host_tests/bmm_map_test.cc" -o "$O/bmm_map_test"
 "$O/bmm_map_test"
 
-g++ "${CXXFLAGS[@]}" -DNPU_HOST_MODEL "$P/sw/host_tests/ew_map_test.cc" -o "$O/ew_map_test"
+g++ "${CXXFLAGS[@]}" -DNPU_HOST_MODEL "$P/sw/host_tests/ew_map_test.cc" \
+  "$R/tflite-micro/tensorflow/lite/kernels/internal/quantization_util.cc" -o "$O/ew_map_test"
 "$O/ew_map_test"
+
+g++ "${CXXFLAGS[@]}" "$P/sw/host_tests/copy_test.cc" -o "$O/copy_test"
+"$O/copy_test"
+
+g++ "${CXXFLAGS[@]}" -DNPU_HOST_MODEL "$P/sw/host_tests/copy_test.cc" -o "$O/copy_test_npu"
+"$O/copy_test_npu"
+
+g++ "${CXXFLAGS[@]}" "$P/sw/host_tests/mean_test.cc" -o "$O/mean_test"
+"$O/mean_test"

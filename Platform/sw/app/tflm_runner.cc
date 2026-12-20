@@ -45,7 +45,8 @@ class OpProfiler : public tflite::MicroProfilerInterface {
  public:
   static const int kMaxOps = 400, kMaxTypes = 32;
   uint32_t BeginEvent(const char* tag) override {
-    cur_tag_ = tag; start_ = perf_get_mcycle64(); return 0;
+    cur_tag_ = tag; npu0_ = g_npu_busy_total; cache0_ = g_npu_cache_total;
+    start_ = perf_get_mcycle64(); return 0;
   }
   void EndEvent(uint32_t) override {
     uint64_t d = perf_get_mcycle64() - start_;
@@ -55,7 +56,8 @@ class OpProfiler : public tflite::MicroProfilerInterface {
     for (; t < ntypes_; ++t) if (strcmp(types_[t], cur_tag_) == 0) break;
     if (t == ntypes_ && ntypes_ < kMaxTypes) types_[ntypes_++] = cur_tag_;
     if (t < kMaxTypes) { type_cycles_[t] += d; type_count_[t]++; }
-    if (idx_ <= 400) printf("OP %d %s %llu\n", idx_ - 1, cur_tag_, (unsigned long long)d);
+    if (idx_ <= 400) printf("OP %d %s %llu npu=%u cache=%u\n", idx_ - 1, cur_tag_, (unsigned long long)d,
+                            (unsigned)(g_npu_busy_total - npu0_), (unsigned)(g_npu_cache_total - cache0_));
   }
   void Reset() { idx_ = 0; ntypes_ = 0; memset(type_cycles_, 0, sizeof(type_cycles_)); memset(type_count_, 0, sizeof(type_count_)); }
   void Print(uint64_t total) {
@@ -67,11 +69,15 @@ class OpProfiler : public tflite::MicroProfilerInterface {
     printf("--- first 60 ops ---\n");
     for (int i = 0; i < 60 && i < idx_ && i < kMaxOps; ++i)
       printf("OP %3d %-20s %llu\n", i, op_tag_[i], (unsigned long long)op_cycles_[i]);
+    printf("DBG qmean calls=%u fast=%u requant_cyc=%u qmean_total=%u | mean calls=%u total=%u\n",
+           (unsigned)g_aaml_dbg[0], (unsigned)g_aaml_dbg[1], (unsigned)g_aaml_dbg[2],
+           (unsigned)g_aaml_dbg[3], (unsigned)g_aaml_dbg[4], (unsigned)g_aaml_dbg[5]);
     printf("--- END PROFILE ---\n");
   }
  private:
   const char* cur_tag_ = "";
   uint64_t start_ = 0;
+  uint32_t npu0_ = 0, cache0_ = 0;
   int idx_ = 0, ntypes_ = 0;
   uint64_t op_cycles_[kMaxOps];
   const char* op_tag_[kMaxOps];

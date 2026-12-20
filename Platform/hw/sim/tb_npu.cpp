@@ -135,9 +135,11 @@ int main(int argc, char** argv) {
   mem = load_hex(dir + "/mem.hex");
   expm = load_hex(dir + "/expect.hex");
   // elementwise test if ew_params.txt exists, matrix-multiply test otherwise
-  bool ew = std::ifstream(dir + "/ew_params.txt").good();
-  std::vector<uint32_t> p = load_hex(dir + (ew ? "/ew_params.txt" : "/params.txt"));
-  if (p.size() != (ew ? 18u : 15u) || mem.size() != expm.size()) fail("bad input files");
+  // copy-unit test if cp_params.txt exists
+  bool cp = std::ifstream(dir + "/cp_params.txt").good();
+  bool ew = !cp && std::ifstream(dir + "/ew_params.txt").good();
+  std::vector<uint32_t> p = load_hex(dir + (cp ? "/cp_params.txt" : ew ? "/ew_params.txt" : "/params.txt"));
+  if (p.size() != (cp ? 9u : ew ? 18u : 15u) || mem.size() != expm.size()) fail("bad input files");
 
   t = new VNPU;
   t->rst_n = 0; t->NPU_start = 0;
@@ -154,7 +156,13 @@ int main(int argc, char** argv) {
     cmd(6, 0, 0, 0);                              // EW_START
     npu_cycles = cmd(5, 0, 0, 0);                 // WAIT
   }
-  for (int run = 0; run < 2 && !ew; ++run) {
+  for (int run = 0; run < 2 && cp; ++run) {
+    for (int i = 0; i < 8; i += 2) cmd(3, 34 + i, p[i], p[i + 1]);
+    cmd(3, 42, p[8], 0);
+    cmd(7, 0, 0, 0);                              // CP_START
+    npu_cycles = cmd(5, 0, 0, 0);                 // WAIT
+  }
+  for (int run = 0; run < 2 && !ew && !cp; ++run) {
     cmd(3, 0, p[0], p[1]);
     cmd(3, 2, p[2], p[3]);
     cmd(3, 4, p[4], p[5]);
@@ -180,7 +188,11 @@ int main(int argc, char** argv) {
     }
   }
   if (errs) { printf("FAIL %zu word mismatches\n", errs); return 1; }
-  if (ew)
+  if (cp)
+    printf("PASS  CP words=%u rows=%u planes=%u  npu_cycles=%u  rd_beats=%llu wr_beats=%llu\n",
+           p[2], p[3], p[4], npu_cycles, (unsigned long long)rd_beats,
+           (unsigned long long)wr_beats);
+  else if (ew)
     printf("PASS  EW R=%u D=%u  npu_cycles=%u  rd_beats=%llu wr_beats=%llu\n",
            p[3], p[4], npu_cycles, (unsigned long long)rd_beats,
            (unsigned long long)wr_beats);

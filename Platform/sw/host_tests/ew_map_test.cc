@@ -9,7 +9,9 @@
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
 #include "tensorflow/lite/kernels/internal/reference/reduce.h"
+#include "tensorflow/lite/kernels/internal/reference/softmax.h"
 #include "tensorflow/lite/kernels/internal/reference/sub.h"
+#include "tensorflow/lite/kernels/internal/quantization_util.h"
 
 using namespace tflite;
 
@@ -39,6 +41,33 @@ void npu_host_ew_run(int op, const void* av, int ma, const void* bv, int mb, voi
                      int rows, int cols, const NpuEwQuant& q) {
   const int8_t* a = (const int8_t*)av;
   const int8_t* b = (const int8_t*)bv;
+  if (op == kNpuEwSm1) {                 // {sum T[max - x], max} per row
+    const int32_t* t = (const int32_t*)bv;
+    int32_t* y = (int32_t*)yv;
+    for (int r = 0; r < rows; ++r) {
+      int mx = -128;
+      for (int c = 0; c < cols; ++c) mx = std::max(mx, (int)a[r * cols + c]);
+      int32_t s = 0;
+      for (int c = 0; c < cols; ++c) s += t[(mx - a[r * cols + c]) & 0xFF];
+      y[2 * r] = s;
+      y[2 * r + 1] = mx;
+    }
+    return;
+  }
+  if (op == kNpuEwSm2) {                 // clamp(MBQM(E[max - x], scale, -exp) + oo)
+    const int32_t* e = (const int32_t*)bv;
+    const int32_t* prm = e + 256;
+    int8_t* y = (int8_t*)yv;
+    for (int r = 0; r < rows; ++r) {
+      const int32_t scale = prm[2 * r];
+      const int ex = prm[2 * r + 1] & 0xFF;
+      const int mx = (int8_t)((prm[2 * r + 1] >> 8) & 0xFF);
+      for (int c = 0; c < cols; ++c)
+        y[r * cols + c] = clamp8(mbqm(e[(mx - a[r * cols + c]) & 0xFF], scale, -ex) + q.oo,
+                                 q.amin, q.amax);
+    }
+    return;
+  }
   if (op == kNpuEwRowSum) {
     int32_t* y = (int32_t*)yv;
     for (int r = 0; r < rows; ++r) {
@@ -178,6 +207,19 @@ int main() {
         printf("FAIL sqd not offloaded\n"); ++fails;
       }
       cmp("sqd row", o1, o2);
+    }
+    // ---- SOFTMAX (attention shape) through the NPU passes
+    {
+      SoftmaxParams sp;
+      int32_t mult; int shift;
+      PreprocessSoftmaxScaling(1.0, ri(1, 4000) / 10000.0, 5, &mult, &shift);
+      sp.input_multiplier = mult; sp.input_left_shift = shift;
+      sp.diff_min = -1 * CalculateInputRadius(5, shift);
+      std::vector<int8_t> in(125000), o1(125000), o2(125000);
+      for (auto& v : in) v = (int8_t)ri((t & 1) ? -40 : -128, (t & 1) ? 40 : 127);
+      reference_ops::Softmax<int8_t, int8_t>(sp, att, in.data(), att, o1.data());
+      reference_ops::Softmax(sp, att, in.data(), att, o2.data());
+      cmp("softmax", o1, o2);
     }
     // ---- MEAN over the last axis (integer path)
     {

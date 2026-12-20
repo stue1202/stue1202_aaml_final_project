@@ -58,7 +58,7 @@ static inline void aaml_vcheck(const char*, const void*, uint32_t, int, int, int
 #endif
 
 enum NpuEwOp { kNpuEwAdd = 0, kNpuEwSub = 1, kNpuEwMul = 2, kNpuEwSqd = 3,
-               kNpuEwRowSum = 4 };
+               kNpuEwRowSum = 4, kNpuEwSm1 = 5, kNpuEwSm2 = 6 };
 enum NpuEwMode { kNpuEwFull = 0, kNpuEwRow = 1, kNpuEwCol = 2,
                  kNpuEwScalar = 3 };
 
@@ -112,6 +112,17 @@ static inline void npu_ew_run(int op, const void* a, int mode_a, const void* b,
                               const NpuEwQuant& q) {
   npu_host_ew_run(op, a, mode_a, b, mode_b, y, rows, cols, q);
 }
+// copy unit model: for p, r: copy `words` words (byte strides)
+static inline void npu_cp_run(const void* src, void* dst, int words, int rows,
+                              int planes, int32_t ss, int32_t ds, int32_t sp,
+                              int32_t dp) {
+  for (int p = 0; p < planes; ++p)
+    for (int r = 0; r < rows; ++r) {
+      const uint8_t* s = (const uint8_t*)src + (intptr_t)p * sp + (intptr_t)r * ss;
+      uint8_t* d = (uint8_t*)dst + (intptr_t)p * dp + (intptr_t)r * ds;
+      for (int i = 0; i < words * 4; ++i) d[i] = s[i];
+    }
+}
 
 #elif NPU_FC_AVAILABLE
 
@@ -126,19 +137,28 @@ static inline void npu_ew_run(int op, const void* a, int mode_a, const void* b,
   })
 
 extern uint32_t g_npu_use_fence;
+extern uint32_t g_npu_busy_total;    // sum of NPU WAIT cycle counts
+extern uint32_t g_npu_cache_total;   // CPU cycles spent in cache maintenance
+extern uint32_t g_aaml_dbg[8];       // ad-hoc profiling counters
+static inline uint32_t npu_rdcycle() {
+  uint32_t c; __asm__ volatile("csrr %0, mcycle" : "=r"(c)); return c;
+}
 
 // Write dirty lines back so the NPU reads what the CPU produced.
 static inline void npu_cbo_clean_range(const void* p, uint32_t n) {
+  const uint32_t t0 = npu_rdcycle();
   uintptr_t a = (uintptr_t)p & ~(uintptr_t)31u;
   const uintptr_t e = (uintptr_t)p + n;
   for (; a < e; a += 32) {
     register uintptr_t a0 asm("a0") = a;
     __asm__ volatile(".word 0x0015200F" : "+r"(a0) : : "memory");  // cbo.clean
   }
+  g_npu_cache_total += npu_rdcycle() - t0;
 }
 
 // Write back and drop lines the NPU is about to overwrite.
 static inline void npu_cbo_flush_range(const void* p, uint32_t n) {
+  const uint32_t t0 = npu_rdcycle();
   uintptr_t a = (uintptr_t)p & ~(uintptr_t)31u;
   const uintptr_t e = (uintptr_t)p + n;
   for (; a < e; a += 32) {
@@ -149,6 +169,7 @@ static inline void npu_cbo_flush_range(const void* p, uint32_t n) {
   // cache operation before START: fence.i makes the D-cache write back every
   // dirty line (clean_all), as a safety net for the per-line cbo.clean.
   if (g_npu_use_fence) __asm__ volatile("fence.i" : : : "memory");
+  g_npu_cache_total += npu_rdcycle() - t0;
 }
 
 extern uint32_t g_npu_fc_calls;
@@ -176,6 +197,7 @@ static inline void npu_mm_launch(const int8_t* x, const int8_t* w,
   NPU_FC_INSN(3, 2, bias, y);
   NPU_FC_INSN(4, 0, 0, 0);                        // START
   g_npu_fc_last_cycles = NPU_FC_INSN(5, 0, 0, 0);  // WAIT
+  g_npu_busy_total += g_npu_fc_last_cycles;
   ++g_npu_fc_calls;
 }
 
@@ -217,7 +239,23 @@ static inline void npu_ew_run(int op, const void* a, int mode_a, const void* b,
   NPU_FC_INSN(3, 32, q.amin, q.amax);
   NPU_FC_INSN(6, 0, 0, 0);                         // EW_START
   g_npu_fc_last_cycles = NPU_FC_INSN(5, 0, 0, 0);  // WAIT
+  g_npu_busy_total += g_npu_fc_last_cycles;
   ++g_npu_ew_calls;
+}
+
+// Strided word copy on the copy unit (hw/srcs/cp_unit.v), blocking. The caller
+// is responsible for cache maintenance (see npu_copy3d).
+static inline void npu_cp_run(const void* src, void* dst, int words, int rows,
+                              int planes, int32_t ss, int32_t ds, int32_t sp,
+                              int32_t dp) {
+  NPU_FC_INSN(3, 34, src, dst);
+  NPU_FC_INSN(3, 36, words, rows);
+  NPU_FC_INSN(3, 38, planes, ss);
+  NPU_FC_INSN(3, 40, ds, sp);
+  NPU_FC_INSN(3, 42, dp, 0);
+  NPU_FC_INSN(7, 0, 0, 0);                         // CP_START
+  g_npu_fc_last_cycles = NPU_FC_INSN(5, 0, 0, 0);  // WAIT
+  g_npu_busy_total += g_npu_fc_last_cycles;
 }
 
 #else  // !NPU_FC_AVAILABLE
@@ -235,7 +273,36 @@ static inline bool npu_fc_run(const int8_t*, const int8_t*, const int32_t*,
 }
 static inline void npu_ew_run(int, const void*, int, const void*, int, void*,
                               int, int, const NpuEwQuant&) {}
+static inline void npu_cp_run(const void*, void*, int, int, int, int32_t,
+                              int32_t, int32_t, int32_t) {}
 
 #endif  // NPU_FC_AVAILABLE
+
+// 3-level strided copy with cache maintenance:
+//   for p < planes, r < rows: dst[p*dp + r*ds ..] = src[p*sp + r*ss ..] (words*4 B)
+// Addresses and (non-negative) byte strides must be multiples of 4, and the
+// source and destination ranges must not overlap. Returns false if unsupported.
+static inline bool npu_copy3d(const void* src, void* dst, int words, int rows,
+                              int planes, int32_t ss, int32_t ds, int32_t sp,
+                              int32_t dp) {
+  if (!NPU_FC_AVAILABLE) return false;
+  if (words < 1 || words > 65535 || rows < 1 || rows > 65535 || planes < 1 ||
+      planes > 65535)
+    return false;
+  if ((((uintptr_t)src | (uintptr_t)dst | (uint32_t)ss | (uint32_t)ds |
+        (uint32_t)sp | (uint32_t)dp) & 3u) != 0)
+    return false;
+  if (ss < 0 || ds < 0 || sp < 0 || dp < 0) return false;
+  const uint32_t sspan = (uint32_t)(planes - 1) * (uint32_t)sp +
+                         (uint32_t)(rows - 1) * (uint32_t)ss + (uint32_t)words * 4u;
+  const uint32_t dspan = (uint32_t)(planes - 1) * (uint32_t)dp +
+                         (uint32_t)(rows - 1) * (uint32_t)ds + (uint32_t)words * 4u;
+  const uintptr_t s0 = (uintptr_t)src, d0 = (uintptr_t)dst;
+  if (s0 < d0 + dspan && d0 < s0 + sspan) return false;   // overlap
+  npu_cbo_clean_range(src, sspan);
+  npu_cbo_flush_range(dst, dspan);
+  npu_cp_run(src, dst, words, rows, planes, ss, ds, sp, dp);
+  return true;
+}
 
 #endif  // PLATFORM_SW_APP_NPU_FC_H_

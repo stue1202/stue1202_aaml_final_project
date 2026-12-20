@@ -268,6 +268,36 @@ TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
     const int batches = shape.FlatSize() / (rows * cols);
     const int8_t* src = tflite::micro::GetTensorData<int8_t>(&tensor_in);
     int8_t* dst = tflite::micro::GetTensorData<int8_t>(tensor_out);
+    if ((cols & 3) == 0 && ((uintptr_t)src & 3) == 0) {
+      // word loads (4 consecutive columns of one row) scattered to 4 output
+      // rows, in tiles of 32 input rows so source and destination lines
+      // stay in the 16 KB D-cache
+      for (int b = 0; b < batches; ++b) {
+        for (int r0 = 0; r0 < rows; r0 += 32) {
+          const int r1 = r0 + 32 < rows ? r0 + 32 : rows;
+          for (int c = 0; c < cols; c += 4) {
+            const uint32_t* sp =
+                reinterpret_cast<const uint32_t*>(src + r0 * cols + c);
+            uint8_t* d0 = reinterpret_cast<uint8_t*>(dst + c * rows);
+            uint8_t* d1 = d0 + rows;
+            uint8_t* d2 = d1 + rows;
+            uint8_t* d3 = d2 + rows;
+            const int cw = cols >> 2;
+            for (int r = r0; r < r1; ++r) {
+              const uint32_t w = *sp;
+              sp += cw;
+              d0[r] = (uint8_t)w;
+              d1[r] = (uint8_t)(w >> 8);
+              d2[r] = (uint8_t)(w >> 16);
+              d3[r] = (uint8_t)(w >> 24);
+            }
+          }
+        }
+        src += rows * cols;
+        dst += rows * cols;
+      }
+      return kTfLiteOk;
+    }
     for (int b = 0; b < batches; ++b) {
       for (int r = 0; r < rows; ++r) {
         const int8_t* s_row = src + r * cols;

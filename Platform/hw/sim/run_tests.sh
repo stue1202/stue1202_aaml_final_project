@@ -6,7 +6,7 @@ H=$(cd "$(dirname "$0")/.." && pwd)
 W=${1:-$H/../build/sim}
 mkdir -p "$W"
 verilator --cc --exe --build -O2 -Wno-fatal -Wno-WIDTH --top-module NPU \
-  "$H/srcs/NPU.v" "$H/srcs/fc_pe.v" "$H/srcs/fc_requant.v" "$H/srcs/ew_unit.v" "$H/sim/tb_npu.cpp" \
+  "$H/srcs/NPU.v" "$H/srcs/fc_pe.v" "$H/srcs/fc_requant.v" "$H/srcs/ew_unit.v" "$H/srcs/cp_unit.v" "$H/sim/tb_npu.cpp" \
   -Mdir "$W/obj" -o Vtb -CFLAGS -O2 > "$W/build.log" 2>&1 || { cat "$W/build.log"; exit 1; }
 
 # "seed M K N extra-args"
@@ -68,6 +68,11 @@ EW_CASES=(
   "114 sum full full 9 2047 --aoff 1"
   "115 add row col 3 5 --aoff 1 --boff 2 --yoff 3"
   "116 sub full scalar 130 1 --yoff 1"
+  "117 sm1 full full 1000 125"
+  "118 sm1 full full 13 77 --aoff 3"
+  "119 sm2 full full 1000 125 --yoff 1"
+  "120 sm2 full full 9 300 --aoff 2 --yoff 3"
+  "121 sm2 full full 1024 64 --aoff 1"
 )
 for c in "${EW_CASES[@]}"; do
   set -- $c
@@ -75,6 +80,29 @@ for c in "${EW_CASES[@]}"; do
   d="$W/ew_$seed"
   python3 -I "$H/sim/gen_ew_test.py" --seed "$seed" --op "$op" --ma "$ma" --mb "$mb" \
     --rows "$r" --cols "$dd" "$@" --memwords $((1 << 21)) --out "$d" > "$d.gen.log"
+  if "$W/obj/Vtb" "$d" "$seed" > "$d.log" 2>&1; then
+    echo "[ok]   $(cat "$d.gen.log")  ->  $(tail -1 "$d.log")"
+  else
+    echo "[FAIL] $(cat "$d.gen.log")"; tail -5 "$d.log"; fail=1
+  fi
+  rm -f "$d/mem.hex" "$d/expect.hex"
+done
+# copy unit: "seed generator-args"
+CP_CASES=(
+  "201 --transpose 125 8 64"
+  "202 --transpose 8 125 64"
+  "203 --flat 16384"
+  "204 --flat 1 --src 4092 --dst 8188"
+  "205 --raw 3 5 7 64 12 4000 100 --src 4084 --dst 1048572"
+  "206 --raw 1100 2 1 8192 4400 0 0 --src 4 --dst 1048576"
+  "207 --transpose 125 4 4 --src 4088"
+  "208 --raw 64 3 2 4096 256 12288 768 --src 3840 --dst 1052416"
+)
+for c in "${CP_CASES[@]}"; do
+  set -- $c
+  seed=$1; shift 1
+  d="$W/cp_$seed"
+  python3 -I "$H/sim/gen_cp_test.py" --seed "$seed" "$@" --memwords $((1 << 21)) --out "$d" > "$d.gen.log"
   if "$W/obj/Vtb" "$d" "$seed" > "$d.log" 2>&1; then
     echo "[ok]   $(cat "$d.gen.log")  ->  $(tail -1 "$d.log")"
   else
