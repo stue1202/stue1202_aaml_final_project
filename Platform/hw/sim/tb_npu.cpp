@@ -16,6 +16,7 @@
 
 static VNPU* t;
 static uint64_t cyc = 0;
+double sc_time_stamp() { return (double)cyc; }
 static std::vector<uint32_t> mem, expm;
 static uint32_t rs = 1;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }

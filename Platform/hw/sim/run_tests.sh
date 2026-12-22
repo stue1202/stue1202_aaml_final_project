@@ -34,6 +34,12 @@ CASES=(
   "20 17 9 130 --relu --xoff 3 --woff-addr 2 --yoff 1"
   "21 64 3 200 --bmm --xoff 1 --woff-addr 1 --yoff 2"
   "22 125 2 5 --bmm --xoff 3 --woff-addr 3 --yoff 3"
+  # pair mode (K % 4 == 0) edge cases: odd N, K = 4, max K, tile boundaries
+  "23 125 4 1 --bmm --yoff 1"
+  "24 128 2048 3 --xoff 1 --woff-addr 2"
+  "25 125 4 129 --relu --woff-addr 1 --yoff 2"
+  "26 1 2048 2048 --bmm"
+  "27 125 64 127 --bmm --xoff 3 --woff-addr 3 --yoff 1"
 )
 fail=0
 for c in "${CASES[@]}"; do

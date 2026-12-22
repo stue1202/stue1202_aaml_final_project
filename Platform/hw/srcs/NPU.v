@@ -22,7 +22,9 @@
 // Architecture
 //   * 128-PE 1-D systolic array. PE r keeps token row X[r][*] in a private
 //     BRAM bank, so every W byte fetched from DDR is reused by all M rows.
-//   * W bytes enter PE 0 one per cycle and hop one PE per cycle.
+//   * W enters PE 0 one k per cycle and hops one PE per cycle. When K % 4 == 0
+//     two columns (n, n+1) are sent per pass, packed as w1*2^16 + w0, and each
+//     PE does both MACs with one DSP48 multiply (x * packed weight).
 //   * X rows and the W stream are realigned to byte lane 0 by a byte aligner.
 //   * Per-column results are drained through a shift chain into a pipelined,
 //     bit-exact requantiser, collected in a double-buffered 64-column output
@@ -111,7 +113,6 @@ module NPU (
     output M_AXI_RREADY
 );
     localparam NPE      = 128;
-    localparam MIN_GAP  = 8'd140;   // min cycles between two column 'last' issues
     localparam WF_DEPTH = 256;      // weight FIFO depth (32-bit words)
 
     // ------------------------------------------------------------------
@@ -424,7 +425,10 @@ module NPU (
     wire [20:0] blen    = (bl_a > {10'd0, to4k_r}) ? {10'd0, to4k_r} : bl_a;
     wire [20:0] wf_need = {12'd0, wf_count} + {11'd0, w_inflight} + blen;
     wire [20:0] rd_need = {11'd0, inflight} + blen;
-    wire        rq_ok   = (rq_rg == RG_W) ? (wf_need <= WF_DEPTH) : (rd_need <= 21'd128);
+    // W: keep 4 words of slack. A beat leaves w_inflight one cycle before it
+    // enters wf_count (aligner register), and an unaligned region emits one
+    // extra flush word; without the slack the FIFO can overflow by a word.
+    wire        rq_ok   = (rq_rg == RG_W) ? (wf_need <= WF_DEPTH - 4) : (rd_need <= 21'd128);
     // the NPU's SmartConnect port is configured for 2 outstanding reads/writes
     wire        rq_issue = running && !run_go && !ar_v && (rq_rg != RG_DONE) && rq_ok &&
                            (ar_out < 2'd2);
@@ -678,6 +682,12 @@ module NPU (
     always @(posedge clk) begin
         if (wf_push) wf_mem[wf_wp] <= em_d;
     end
+`ifdef VERILATOR
+    always @(posedge clk) begin
+        if (wf_push && !wf_pop && wf_count >= WF_DEPTH)
+            $fatal(1, "ASSERT: weight FIFO overflow (count=%0d)", wf_count);
+    end
+`endif
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             wf_wp <= 8'd0; wf_rp <= 8'd0; wf_count <= 9'd0;
@@ -691,19 +701,61 @@ module NPU (
     end
 
     // ------------------------------------------------------------------
-    // issue unit : feeds the systolic array head, one W byte per cycle
+    // issue unit : feeds the systolic array head, one k per cycle
+    //
+    // Pair mode (K % 4 == 0): every W column starts on an aligned stream word,
+    // so a loader copies the W stream column by column into ping-pong column
+    // buffers (bank b: cb0 = even column n, cb1 = odd column n+1) and the
+    // issuer sends both columns' byte k in one packed word per cycle
+    // (w1 * 2^16 + w0), i.e. two columns per pass.  The last column of an odd
+    // N goes alone (w1 = 0).
+    // Single mode (K % 4 != 0): one W byte per cycle straight from the FIFO.
     // ------------------------------------------------------------------
+    localparam [8:0] MG1 = 9'd140;   // single: >= NPE + 12
+    localparam [8:0] MG2 = 9'd272;   // pair  : >= 2*NPE + 16 (two drain passes)
+
+    wire        pm = (c_k[1:0] == 2'd0);
+    wire [ 9:0] kw = c_k[11:2];                 // words per column (pair mode)
+
     reg        is_act, is_fin;
     reg [11:0] is_n, is_k;
     reg [ 1:0] wbi;                      // byte index inside the FIFO head word
-    reg [ 7:0] gap;
+    reg [ 8:0] gap;
     reg [ 5:0] blocks_written;
+    reg        is_b;                     // column-buffer bank being issued
+
+    // ---------------- column buffers (pair mode) ----------------
+    (* ram_style = "block" *) reg [31:0] cb0 [0:1023];
+    (* ram_style = "block" *) reg [31:0] cb1 [0:1023];
+    reg        ld_b, ld_c, ld_done;
+    reg [ 8:0] ld_i;
+    reg [11:0] ld_n;
+    reg [ 1:0] cb_full;
+    reg        cb_rel;                   // release bank ~is_b (one cycle late)
+
+    wire [12:0] ld_n1   = {1'b0, ld_n} + 13'd1;
+    wire        ld_two  = (ld_n1 < {1'b0, c_n});
+    wire        ld_pop  = running && !run_go && pm && !ld_done &&
+                          (wf_count != 9'd0) && !cb_full[ld_b];
+    wire        ld_endc = ({1'b0, ld_i} == kw - 10'd1);
+    wire [12:0] ld_nx   = {1'b0, ld_n} + (ld_two ? 13'd2 : 13'd1);
+
+    always @(posedge clk) begin
+        if (ld_pop && !ld_c) cb0[{ld_b, ld_i}] <= wf_head;
+        if (ld_pop &&  ld_c) cb1[{ld_b, ld_i}] <= wf_head;
+    end
+
+    wire [12:0] is_n1    = {1'b0, is_n} + 13'd1;
+    wire        grp_two  = pm && (is_n1 < {1'b0, c_n});
+    wire [12:0] is_nx    = {1'b0, is_n} + (grp_two ? 13'd2 : 13'd1);
 
     wire        is_kl   = (is_k == c_k - 12'd1);
     wire [ 5:0] is_blk  = is_n[11:6];
     wire        blk_ok  = (is_k != 12'd0) || (is_n[5:0] != 6'd0) || (is_blk < 6'd2) ||
                           ({1'b0, blocks_written} + 7'd1 >= {1'b0, is_blk});
-    wire        can_issue = is_act && (wf_count != 9'd0) && !(is_kl && gap < MIN_GAP) && blk_ok;
+    wire        src_ok  = pm ? cb_full[is_b] : (wf_count != 9'd0);
+    wire [ 8:0] mg      = pm ? MG2 : MG1;
+    wire        can_issue = is_act && src_ok && !(is_kl && gap < mg) && blk_ok;
     reg  [ 7:0] wbyte;
     always @(*) begin
         case (wbi)
@@ -713,34 +765,67 @@ module NPU (
             default: wbyte = wf_head[31:24];
         endcase
     end
-    assign wf_pop = can_issue && (wbi == 2'd3);
+    assign wf_pop = pm ? ld_pop : (can_issue && (wbi == 2'd3));
 
-    // head registers (input of PE 0)
-    reg [ 7:0] h_w;
-    reg [10:0] h_ka;
-    reg        h_vld, h_first, h_last;
+    // loader / column-buffer bookkeeping
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ld_b <= 1'b0; ld_c <= 1'b0; ld_done <= 1'b0; ld_i <= 9'd0; ld_n <= 12'd0;
+            cb_full <= 2'b00; cb_rel <= 1'b0;
+        end else if (run_go) begin
+            ld_b <= 1'b0; ld_c <= 1'b0; ld_done <= 1'b0; ld_i <= 9'd0; ld_n <= 12'd0;
+            cb_full <= 2'b00; cb_rel <= 1'b0;
+        end else begin
+            cb_rel <= pm && can_issue && is_kl;
+            if (ld_pop) begin
+                if (ld_endc) begin
+                    ld_i <= 9'd0;
+                    if (!ld_c && ld_two) begin
+                        ld_c <= 1'b1;
+                    end else begin
+                        ld_c <= 1'b0;
+                        ld_b <= ~ld_b;
+                        ld_n <= ld_nx[11:0];
+                        if (ld_nx >= {1'b0, c_n}) ld_done <= 1'b1;
+                    end
+                end else begin
+                    ld_i <= ld_i + 9'd1;
+                end
+            end
+            // set (bank filled) / clear (bank issued: is_b already toggled)
+            cb_full <= (cb_full
+                        | ((ld_pop && ld_endc && !(!ld_c && ld_two)) ? (2'b01 << ld_b) : 2'b00))
+                       & ~(cb_rel ? (2'b01 << ~is_b) : 2'b00);
+        end
+    end
+
+    // column-buffer read (one cycle) for the issued k
+    reg [31:0] cb0_rd, cb1_rd;
+    always @(posedge clk) begin
+        cb0_rd <= cb0[{is_b, is_k[10:2]}];
+        cb1_rd <= cb1[{is_b, is_k[10:2]}];
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            is_act <= 1'b0; is_fin <= 1'b0;
-            is_n <= 12'd0; is_k <= 12'd0; wbi <= 2'd0; gap <= 8'hFF;
-            h_vld <= 1'b0; h_first <= 1'b0; h_last <= 1'b0;
+            is_act <= 1'b0; is_fin <= 1'b0; is_b <= 1'b0;
+            is_n <= 12'd0; is_k <= 12'd0; wbi <= 2'd0; gap <= 9'h1FF;
         end else if (run_go) begin
-            is_act <= 1'b0; is_fin <= 1'b0;
-            is_n <= 12'd0; is_k <= 12'd0; wbi <= 2'd0; gap <= 8'hFF;
-            h_vld <= 1'b0;
+            is_act <= 1'b0; is_fin <= 1'b0; is_b <= 1'b0;
+            is_n <= 12'd0; is_k <= 12'd0; wbi <= 2'd0; gap <= 9'h1FF;
         end else begin
             if (running && x_loaded && !is_act && !is_fin) is_act <= 1'b1;
 
-            if (can_issue && is_kl)  gap <= 8'd0;
-            else if (gap != 8'hFF)   gap <= gap + 8'd1;
+            if (can_issue && is_kl)  gap <= 9'd0;
+            else if (gap != 9'h1FF)  gap <= gap + 9'd1;
 
             if (can_issue) begin
                 wbi <= wbi + 2'd1;
                 if (is_kl) begin
                     is_k <= 12'd0;
-                    is_n <= is_n + 12'd1;
-                    if (is_n == c_n - 12'd1) begin
+                    is_n <= is_nx[11:0];
+                    if (pm) is_b <= ~is_b;
+                    if (is_nx >= {1'b0, c_n}) begin
                         is_act <= 1'b0;
                         is_fin <= 1'b1;
                     end
@@ -748,42 +833,92 @@ module NPU (
                     is_k <= is_k + 12'd1;
                 end
             end
+        end
+    end
 
-            h_vld   <= can_issue;
-            h_first <= (is_k == 12'd0);
-            h_last  <= is_kl;
+    // ---------------- stage P : weight bytes of the issued k ----------------
+    reg        p_vld, p_first, p_last, p_two, p_pm;
+    reg [10:0] p_ka;
+    reg [ 7:0] p_wb;
+    reg [11:0] p_n;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) p_vld <= 1'b0;
+        else        p_vld <= can_issue && !run_go;
+    end
+    always @(posedge clk) begin
+        p_first <= (is_k == 12'd0);
+        p_last  <= is_kl;
+        p_two   <= grp_two;
+        p_pm    <= pm;
+        p_ka    <= is_k[10:0];
+        p_wb    <= wbyte;
+        p_n     <= is_n;
+    end
+    function [7:0] bsel(input [31:0] w, input [1:0] s);
+        case (s)
+            2'd0:    bsel = w[ 7: 0];
+            2'd1:    bsel = w[15: 8];
+            2'd2:    bsel = w[23:16];
+            default: bsel = w[31:24];
+        endcase
+    endfunction
+    wire [7:0] p_b0 = p_pm ? bsel(cb0_rd, p_ka[1:0]) : p_wb;
+    wire [7:0] p_b1 = p_two ? bsel(cb1_rd, p_ka[1:0]) : 8'd0;
+
+    // head registers (input of PE 0): packed w1 * 2^16 + w0
+    reg [24:0] h_w;
+    reg [10:0] h_ka;
+    reg        h_vld, h_first, h_last;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            h_vld <= 1'b0; h_first <= 1'b0; h_last <= 1'b0;
+        end else begin
+            h_vld   <= p_vld && !run_go;
+            h_first <= p_first;
+            h_last  <= p_last;
         end
     end
     always @(posedge clk) begin
-        h_w  <= wbyte;
-        h_ka <= is_k[10:0];
+        h_w  <= {p_b1[7], p_b1, 16'd0} + {{17{p_b0[7]}}, p_b0};
+        h_ka <= p_ka;
     end
 
     // ---------------- column constant: cc[n] = B[n] + in_off * sum_k W[n][k] ----------------
-    reg  signed [31:0] wsum;
-    wire signed [31:0] wsum_nx = ((is_k == 12'd0) ? 32'sd0 : wsum) + {{24{wbyte[7]}}, wbyte};
-    reg  [31:0] bias_q;
+    reg  signed [31:0] wsum0, wsum1;
+    wire signed [31:0] wsum0_nx = (p_first ? 32'sd0 : wsum0) + {{24{p_b0[7]}}, p_b0};
+    wire signed [31:0] wsum1_nx = (p_first ? 32'sd0 : wsum1) + {{24{p_b1[7]}}, p_b1};
+    wire        p_end = p_vld && p_last;
+    reg         cc2_pend;
+    reg  [31:0] cc2_ws;
+    reg  [11:0] cc2_n;
     reg         ccA_v, ccB_v;
-    reg  [31:0] wsA, prodB, biasB;
+    reg  [31:0] wsA, prodB, bias_q;
+    reg  [11:0] ccA_n;
     reg  [31:0] ccf [0:3];
     reg  [ 1:0] ccf_wp, ccf_rp;
 
     always @(posedge clk) begin
-        if (can_issue) wsum <= wsum_nx;
-        bias_q <= bias_mem[is_n[10:0]];
-        wsA    <= wsum_nx;
+        if (p_vld) begin
+            wsum0 <= wsum0_nx;
+            wsum1 <= wsum1_nx;
+        end
+        cc2_ws <= wsum1_nx;
+        cc2_n  <= p_n + 12'd1;
+        wsA    <= p_end ? wsum0_nx : cc2_ws;
+        ccA_n  <= p_end ? p_n : cc2_n;
         prodB  <= $signed(c_inoff) * $signed(wsA);
-        biasB  <= c_hasb ? bias_q : 32'd0;
-        if (ccB_v) ccf[ccf_wp] <= biasB + prodB;
+        bias_q <= bias_mem[ccA_n[10:0]];
+        if (ccB_v) ccf[ccf_wp] <= (c_hasb ? bias_q : 32'd0) + prodB;
     end
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ccA_v <= 1'b0; ccB_v <= 1'b0; ccf_wp <= 2'd0;
+            cc2_pend <= 1'b0; ccA_v <= 1'b0; ccB_v <= 1'b0; ccf_wp <= 2'd0;
         end else if (run_go) begin
-            ccA_v <= 1'b0; ccB_v <= 1'b0; ccf_wp <= 2'd0;
+            cc2_pend <= 1'b0; ccA_v <= 1'b0; ccB_v <= 1'b0; ccf_wp <= 2'd0;
         end else begin
-            ccA_v <= can_issue && is_kl;
-            ccB_v <= ccA_v;
+            cc2_pend <= p_end && p_two;
+            ccA_v    <= p_end || cc2_pend;
+            ccB_v    <= ccA_v;
             if (ccB_v) ccf_wp <= ccf_wp + 2'd1;
         end
     end
@@ -791,12 +926,13 @@ module NPU (
     // ------------------------------------------------------------------
     // systolic array
     // ------------------------------------------------------------------
-    wire [ 7:0] ch_w  [0:NPE];
+    wire [24:0] ch_w  [0:NPE];
     wire [10:0] ch_ka [0:NPE];
     wire        ch_vld[0:NPE];
     wire        ch_fst[0:NPE];
     wire        ch_lst[0:NPE];
     wire [31:0] sh    [0:NPE];
+    wire [31:0] sh1   [0:NPE];
     wire        cap   [0:NPE-1];
 
     assign ch_w[0]   = h_w;
@@ -804,7 +940,10 @@ module NPU (
     assign ch_vld[0] = h_vld;
     assign ch_fst[0] = h_first;
     assign ch_lst[0] = h_last;
-    assign sh[NPE]   = 32'd0;
+    // the odd-column chain follows the even one: after NPE shifts of sh[0]
+    // the odd column's row 0 arrives at sh[0]
+    assign sh[NPE]   = sh1[0];
+    assign sh1[NPE]  = 32'd0;
 
     (* max_fanout = 32 *) reg par_load;
 
@@ -828,8 +967,10 @@ module NPU (
                 .ld_addr  (xw_addr),
                 .ld_data  (xw_data),
                 .par_load (par_load),
-                .sh_in    (sh[g+1]),
-                .sh_out   (sh[g]),
+                .sh_in0   (sh[g+1]),
+                .sh_in1   (sh1[g+1]),
+                .sh_out0  (sh[g]),
+                .sh_out1  (sh1[g]),
                 .cap_o    (cap[g])
             );
         end
@@ -840,40 +981,57 @@ module NPU (
         else        par_load <= cap[NPE-1];
     end
 
-    // ---------------- drain: rows 0..M-1 of one column leave sh[0] ----------------
-    reg        dr_act;
-    reg [ 6:0] dr_row;
-    reg [11:0] dr_n;
-    reg [31:0] dr_cc;
+    // ---------------- drain ----------------
+    // After par_load, sh[0] carries rows 0..NPE-1 of the even column, then
+    // rows 0..NPE-1 of the odd column.  dr_cnt counts those 2*NPE slots; the
+    // first M of each half are real rows.
+    reg        dr_act, dr_two;
+    reg [ 8:0] dr_cnt;
+    reg [11:0] dr_n;                     // first column of the group
+    reg [31:0] dr_cc0, dr_cc1;
+    wire [12:0] dr_n1  = {1'b0, dr_n} + 13'd1;
+    wire        dr_ph0 = dr_act && (dr_cnt < {1'b0, c_m});
+    wire        dr_ph1 = dr_act && dr_two && (dr_cnt >= NPE) &&
+                         (dr_cnt < NPE + {1'b0, c_m});
+    wire        dr_ov  = dr_ph0 || dr_ph1;
+    wire [ 8:0] dr_r9  = dr_ph1 ? (dr_cnt - NPE) : dr_cnt;
+    wire [ 6:0] dr_row = dr_r9[6:0];
+    wire [11:0] dr_on  = dr_ph1 ? dr_n1[11:0] : dr_n;
+    wire [31:0] dr_cc  = dr_ph1 ? dr_cc1 : dr_cc0;
+    wire        dr_end = dr_two ? (dr_cnt == NPE + {1'b0, c_m} - 9'd1)
+                                : (dr_cnt == {1'b0, c_m} - 9'd1);
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            dr_act <= 1'b0; dr_row <= 7'd0; dr_n <= 12'd0; ccf_rp <= 2'd0;
+            dr_act <= 1'b0; dr_two <= 1'b0; dr_cnt <= 9'd0; dr_n <= 12'd0; ccf_rp <= 2'd0;
         end else if (run_go) begin
-            dr_act <= 1'b0; dr_row <= 7'd0; dr_n <= 12'd0; ccf_rp <= 2'd0;
+            dr_act <= 1'b0; dr_two <= 1'b0; dr_cnt <= 9'd0; dr_n <= 12'd0; ccf_rp <= 2'd0;
         end else if (par_load) begin
             dr_act <= 1'b1;
-            dr_row <= 7'd0;
-            ccf_rp <= ccf_rp + 2'd1;
+            dr_cnt <= 9'd0;
+            dr_two <= pm && (dr_n1 < {1'b0, c_n});
+            ccf_rp <= ccf_rp + ((pm && (dr_n1 < {1'b0, c_n})) ? 2'd2 : 2'd1);
         end else if (dr_act) begin
-            if ({1'b0, dr_row} == c_m - 8'd1) begin
+            dr_cnt <= dr_cnt + 9'd1;
+            if (dr_end) begin
                 dr_act <= 1'b0;
-                dr_n   <= dr_n + 12'd1;
-            end else begin
-                dr_row <= dr_row + 7'd1;
+                dr_n   <= dr_n + (dr_two ? 12'd2 : 12'd1);
             end
         end
     end
     always @(posedge clk) begin
-        if (par_load) dr_cc <= ccf[ccf_rp];
+        if (par_load) begin
+            dr_cc0 <= ccf[ccf_rp];
+            dr_cc1 <= ccf[ccf_rp + 2'd1];
+        end
     end
 
     // destination byte offset of (row, tile column 0): (Y + row*N) mod 4
     wire [ 3:0] dr_rn   = dr_row[1:0] * c_n[1:0];
     wire [ 1:0] dr_off  = c_y[1:0] + dr_rn[1:0];
     wire        dr_blk_last = ({1'b0, dr_row} == c_m - 8'd1) &&
-                              ((dr_n[5:0] == 6'd63) || (dr_n == c_n - 12'd1));
+                              ((dr_on[5:0] == 6'd63) || (dr_on == c_n - 12'd1));
     // tag = {off[1:0], blk_last, blk[5:0], buf, col[5:0], row[6:0]}
-    wire [22:0] dr_tag  = {dr_off, dr_blk_last, dr_n[11:6], dr_n[6], dr_n[5:0], dr_row};
+    wire [22:0] dr_tag  = {dr_off, dr_blk_last, dr_on[11:6], dr_on[6], dr_on[5:0], dr_row};
 
     // register requantiser inputs (adds the row constant)
     reg         rqi_v;
@@ -881,7 +1039,7 @@ module NPU (
     reg  [22:0] rqi_tag;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) rqi_v <= 1'b0;
-        else        rqi_v <= dr_act && !run_go;
+        else        rqi_v <= dr_ov && !run_go;
     end
     always @(posedge clk) begin
         rqi_acc <= sh[0];
