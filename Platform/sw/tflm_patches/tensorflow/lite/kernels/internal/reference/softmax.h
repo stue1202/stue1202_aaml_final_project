@@ -208,48 +208,6 @@ inline void Softmax(const SoftmaxParams& params,
     tbl_valid = true;
   }
 
-#if NPU_FC_AVAILABLE
-  // NPU path: pass 1 computes {sum_c acc_tbl[max - x], max} per row, the CPU
-  // turns each sum into (scale, exponent) with the same GetReciprocal, pass 2
-  // computes every output. Entries with d > -diff_min are 0 in both tables,
-  // which yields exactly the reference's "-128" for those inputs.
-  if (outer_size >= 8 && outer_size <= 1024 && depth >= 1 && depth <= 2048) {
-    alignas(32) static int32_t aaml_acc[256];
-    alignas(32) static int32_t aaml_blk[256 + 2 * 1024];  // exp table + params
-    alignas(32) static int32_t aaml_sums[2 * 1024];
-    for (int d = 0; d < 256; ++d) {
-      aaml_acc[d] = acc_tbl[d];
-      aaml_blk[d] = exp0_tbl[d];
-    }
-    NpuEwQuant q = {0, 0, 0, 0, 0, 0, 0, 0, 0, -128, -128, 127};
-    const uint32_t n_in = (uint32_t)(outer_size * depth);
-    npu_cbo_clean_range(input_data, n_in);
-    npu_cbo_clean_range(aaml_acc, sizeof(aaml_acc));
-    npu_cbo_flush_range(aaml_sums, (uint32_t)(8 * outer_size));
-    npu_ew_run(kNpuEwSm1, input_data, kNpuEwFull, aaml_acc, kNpuEwFull,
-               aaml_sums, outer_size, depth, q);
-    bool ok = true;
-    for (int i = 0; i < outer_size; ++i) {
-      int num_bits_over_unit;
-      const int32_t scale = GetReciprocal(aaml_sums[2 * i],
-                                          kAccumulationIntegerBits,
-                                          &num_bits_over_unit);
-      const int exponent = num_bits_over_unit + 31 - 8;
-      if (exponent < 0 || exponent > 31) ok = false;
-      aaml_blk[256 + 2 * i] = scale;
-      aaml_blk[257 + 2 * i] =
-          ((aaml_sums[2 * i + 1] & 0xFF) << 8) | (exponent & 0xFF);
-    }
-    if (ok) {
-      npu_cbo_clean_range(aaml_blk, (uint32_t)(4 * (256 + 2 * outer_size)));
-      npu_cbo_flush_range(output_data, n_in);
-      npu_ew_run(kNpuEwSm2, input_data, kNpuEwFull, aaml_blk, kNpuEwFull,
-                 output_data, outer_size, depth, q);
-      return;
-    }
-  }
-#endif
-
   for (int i = 0; i < outer_size; ++i) {
     const int8_t* in = input_data + i * depth;
     int8_t* out = output_data + i * depth;

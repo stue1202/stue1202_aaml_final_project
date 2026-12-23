@@ -612,6 +612,13 @@ class MicroMutableOpResolver : public MicroOpResolver {
   }
   /********************** new_add *********************/
 
+  // AAML: register a builtin with an explicit (wrapped) registration.
+  TfLiteStatus AddWrapped(BuiltinOperator op,
+                          const TfLiteRegistration& registration,
+                          TfLiteBridgeBuiltinParseFunction parser) {
+    return AddBuiltin(op, registration, parser);
+  }
+
   unsigned int GetRegistrationLength() { return registrations_len_; }
 
  private:

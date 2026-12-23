@@ -1,58 +1,61 @@
 `timescale 1ns / 1ps
 // -----------------------------------------------------------------------------
-// fc_pe : one processing element of the 1-D systolic FC array.
+// fc_pe : one processing element of the 1-D systolic array, 4 MACs per cycle.
 //
 // Each PE owns one token row X[r][0..K-1] (int8) in a private BRAM bank and
-// computes, for the weight column pair (n0, n1) that streams past it,
-//   acc0 = sum_k X[r][k] * W[n0][k]      acc1 = sum_k X[r][k] * W[n1][k]
-// with ONE DSP48 multiply per cycle: the two weight bytes travel packed as
-//   pk = w1 * 2^16 + w0   (25-bit signed)
-// and p = x * pk = x*w1 * 2^16 + x*w0.  Since |x*w0| <= 2^14 the low product
-// is the signed low 16 bits of p, and x*w1 = (p >> 16) + p[15].
-// In single-column mode the head sends w1 = 0 and acc1 is ignored.
+// computes the dot products with FOUR weight columns n0..n3 per pass, using
+// one DSP48 that runs at twice the platform clock (clk2).
 //
-// The packed weight, its k index and the control flags move one PE per cycle
-// (out_* = registered copy of in_*).
+// Weight stream (one 32-bit word per clk, 4 clks per group of 4 k values):
+//   slot s = in_ka[1:0]:  s[1] selects the column pair (n0,n1) / (n2,n3),
+//                         s[0] selects k+0,k+1 / k+2,k+3
+//   in_w = {o[k+1], e[k+1], o[k], e[k]}   e: even column + 128 (unsigned),
+//                                         o: odd column (signed)
+// Every fast cycle multiplies x[k] by the packed operand o * 2^17 + e, and the
+// DSP accumulates the 4 products of one pair:
+//   P = So * 2^17 + Se,   Se: 18-bit signed, So: 18-bit signed.
+// The fields overlap in one bit; the parity of So is tracked next to the DSP
+// (par), which gives Se[17] = P[17] ^ So[0] and So = P[34:17] + Se[17].
 //
-// Pipeline inside the PE (relative to in_* being valid at cycle t):
-//   t   : BRAM read of word in_ka[10:2]
-//   t+1 : byte select -> x / pk operand registers (DSP A/B regs)
-//   t+2 : multiply (MREG)
-//   t+3 : product register (PREG)
-//   t+4 : split + accumulate
-//   t+5 : on the last k, hold0/hold1 <= acc0/acc1
-// Final sums are parked in hold0/hold1 and later moved into two drain shift
-// chains (sh0 / sh1) by a single parallel-load pulse.
+// The four running sums share one adder and circulate in a 4-deep ring
+// (acc -> SRL), one column per clk.  After the last group the sums enter two
+// drain chains towards PE 0 (columns 0,1 -> chain 0, columns 2,3 -> chain 1).
+// PE r finishes r cycles after PE 0 and is r hops away, so its results reach
+// the output 2r cycles after PE 0's and never collide.
+//
+// The even columns carry an extra 128 * sum_k X[r][k], removed by the row
+// constant in mm_array.
+// Timing (in_* of slot 0 valid in cycle t): BRAM word t+1, P complete at the
+// end of t+4, acc = column c in t+6+c.
 // -----------------------------------------------------------------------------
-module fc_pe (
-    input             clk,
-    input             rst_n,
+module fc_pe #(parameter AW = 28) (
+    input               clk,
+    input               clk2,
+    input               ph_n,       // clk2 domain: phase of the next fast cycle
 
     // systolic weight stream in / out
-    input      [24:0] in_w,
-    input      [10:0] in_ka,
-    input             in_vld,
-    input             in_first,
-    input             in_last,
-    output reg [24:0] out_w,
-    output reg [10:0] out_ka,
-    output reg        out_vld,
-    output reg        out_first,
-    output reg        out_last,
+    input      [31:0]   in_w,
+    input      [10:0]   in_ka,
+    input               in_first,   // first group of a pass
+    input               in_last,    // last group of a pass (qualified with valid)
+    output reg [31:0]   out_w,
+    output reg [10:0]   out_ka,
+    output reg          out_first,
+    output reg          out_last,
 
     // X bank load port (one 32-bit word = 4 int8 per write)
-    input             ld_en,
-    input      [ 8:0] ld_addr,
-    input      [31:0] ld_data,
+    input               ld_en,
+    input      [ 8:0]   ld_addr,
+    input      [31:0]   ld_data,
 
-    // drain shift chains
-    input             par_load,
-    input      [31:0] sh_in0,
-    input      [31:0] sh_in1,
-    output reg [31:0] sh_out0,
-    output reg [31:0] sh_out1,
-    output            cap_o
+    // drain chains
+    input      [AW-1:0] sh_in0,
+    input      [AW-1:0] sh_in1,
+    output reg [AW-1:0] sh_out0,
+    output reg [AW-1:0] sh_out1
 );
+    initial begin out_first = 1'b0; out_last = 1'b0; end
+
     // ---------------- X bank: 512 x 32 = 2 KB (one RAMB18) ----------------
     (* ram_style = "block" *) reg [31:0] bank [0:511];
     reg [31:0] rdw;
@@ -60,95 +63,83 @@ module fc_pe (
         if (ld_en) bank[ld_addr] <= ld_data;
         rdw <= bank[in_ka[10:2]];
     end
-
-    // ---------------- pass-through to the next PE ----------------
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            out_vld   <= 1'b0;
-            out_first <= 1'b0;
-            out_last  <= 1'b0;
-        end else begin
-            out_vld   <= in_vld;
-            out_first <= in_first;
-            out_last  <= in_last;
-        end
-    end
     always @(posedge clk) begin
-        out_w  <= in_w;
-        out_ka <= in_ka;
+        out_w     <= in_w;
+        out_ka    <= in_ka;
+        out_first <= in_first;
+        out_last  <= in_last;
     end
 
-    // ---------------- stage 1 : align weight with BRAM data ----------------
-    reg [24:0] w1;
-    reg [ 1:0] bs1;
-    reg        v1, f1, l1;
+    // ---------------- control delays: cd[i] = out_* delayed by i+1 ----------------
+    reg [3:0] c1, c2, c3, c4, c5;            // {last, first, slot}
+    initial begin c1 = 0; c2 = 0; c3 = 0; c4 = 0; c5 = 0; end
     always @(posedge clk) begin
-        w1  <= in_w;
-        bs1 <= in_ka[1:0];
+        c1 <= {out_last, out_first, out_ka[1:0]};
+        c2 <= c1; c3 <= c2; c4 <= c3; c5 <= c4;
     end
 
-    reg [7:0] x1;
+    // ---------------- double-rate multiply-accumulate (DSP48) ----------------
+    reg               ph;                    // 0 in the first half of a clk cycle
+    reg signed [ 7:0] xq1, xq2;
+    reg signed [24:0] wq1, wq2;
+    reg signed [32:0] mq;
+    (* use_dsp = "yes" *) reg signed [47:0] pq;
+    reg               ld;
+    reg        [ 7:0] xm;
     always @(*) begin
-        case (bs1)
-            2'd0: x1 = rdw[ 7: 0];
-            2'd1: x1 = rdw[15: 8];
-            2'd2: x1 = rdw[23:16];
-            default: x1 = rdw[31:24];
+        case ({out_ka[0], ph})
+            2'd0:    xm = rdw[ 7: 0];
+            2'd1:    xm = rdw[15: 8];
+            2'd2:    xm = rdw[23:16];
+            default: xm = rdw[31:24];
         endcase
     end
-
-    // ---------------- stages 2..4 : DSP48 (A/B reg, M reg, P reg) ----------------
-    reg signed [ 7:0] xr;
-    reg signed [24:0] wr;
-    (* use_dsp = "yes" *) reg signed [32:0] m3;
-    reg signed [32:0] p4;
-    always @(posedge clk) begin
-        xr <= x1;
-        wr <= w1;
-        m3 <= xr * wr;
-        p4 <= m3;
+    wire [15:0] wm = ph ? out_w[31:16] : out_w[15:0];
+    always @(posedge clk2) begin
+        ph  <= ph_n;
+        xq1 <= xm;
+        wq1 <= {wm[15:8], 9'd0, wm[7:0]};
+        xq2 <= xq1;
+        wq2 <= wq1;
+        mq  <= xq2 * wq2;
+        ld  <= !c1[0] && !ph;                // first product of a group
+        if (ld) pq <= {{15{mq[32]}}, mq};
+        else    pq <= pq + {{15{mq[32]}}, mq};
     end
 
-    reg v2, v3, v4, f2, f3, f4, l2, l3, l4;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            v1 <= 1'b0; f1 <= 1'b0; l1 <= 1'b0;
-            v2 <= 1'b0; f2 <= 1'b0; l2 <= 1'b0;
-            v3 <= 1'b0; f3 <= 1'b0; l3 <= 1'b0;
-            v4 <= 1'b0; f4 <= 1'b0; l4 <= 1'b0;
-        end else begin
-            v1 <= in_vld; f1 <= in_first; l1 <= in_last;
-            v2 <= v1; f2 <= f1; l2 <= l1;
-            v3 <= v2; f3 <= f2; l3 <= l2;
-            v4 <= v3; f4 <= f3; l4 <= l3;
+    // parity of So
+    wire pa = out_ka[0] ? ((rdw[16] & out_w[8]) ^ (rdw[24] & out_w[24]))
+                        : ((rdw[ 0] & out_w[8]) ^ (rdw[ 8] & out_w[24]));
+    reg  pa1, pa2, pa3;
+    always @(posedge clk) begin
+        pa1 <= pa;
+        pa2 <= pa1 ^ pa;
+        pa3 <= pa2;
+    end
+
+    // ---------------- accumulate at the platform clock ----------------
+    reg  [34:0]          pc;
+    reg                  pp;
+    always @(posedge clk) begin
+        if (!c3[0]) begin
+            pc <= pq[34:0];
+            pp <= pa3;
         end
     end
-
-    // ---------------- stage 5 : split + accumulate ----------------
-    wire signed [15:0] lo = p4[15:0];
-    wire signed [16:0] hi = p4[32:16] + {16'd0, p4[15]};
-    reg  signed [31:0] acc0, acc1;
-    reg                l5;
+    wire                 s17 = pc[17] ^ pp;
+    wire signed [17:0]   add = c4[0] ? pc[34:17] : {s17, pc[16:0]};
+    wire                 cin = c4[0] & s17;
+    reg  signed [AW-1:0] acc, r1, r2, r3;
     always @(posedge clk) begin
-        if (v4) begin
-            acc0 <= (f4 ? 32'sd0 : acc0) + {{16{lo[15]}}, lo};
-            acc1 <= (f4 ? 32'sd0 : acc1) + {{15{hi[16]}}, hi};
-        end
-    end
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) l5 <= 1'b0;
-        else        l5 <= v4 & l4;
+        acc <= (c4[2] ? {AW{1'b0}} : r3) + {{(AW-18){add[17]}}, add} + {{(AW-1){1'b0}}, cin};
+        r1  <= acc; r2 <= r1; r3 <= r2;
     end
 
-    // ---------------- result park + drain chains ----------------
-    reg [31:0] hold0, hold1;
+    // ---------------- drain chains ----------------
+    wire ins0 = c5[3] & ~c5[1];
+    wire ins1 = c5[3] &  c5[1];
     always @(posedge clk) begin
-        if (l5) begin
-            hold0 <= acc0;
-            hold1 <= acc1;
-        end
-        sh_out0 <= par_load ? hold0 : sh_in0;
-        sh_out1 <= par_load ? hold1 : sh_in1;
+        sh_out0 <= ins0 ? acc : sh_in0;
+        sh_out1 <= ins1 ? acc : sh_in1;
     end
-    assign cap_o = l5;
 endmodule

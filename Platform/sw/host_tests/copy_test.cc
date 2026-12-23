@@ -4,6 +4,21 @@
 #include <vector>
 #include "tensorflow/lite/kernels/internal/reference/transpose.h"
 using namespace tflite;
+#ifdef NPU_HOST_MODEL
+// Model of the copy unit (hw/srcs/cp_unit.v) behind the custom instructions.
+// The registers are 32 bits wide, so the test is linked as a non-PIE binary
+// with its buffers in the low 4 GB.
+extern "C" uint32_t npu_host_insn(int f3, int f7, uint32_t a, uint32_t b) {
+  static uint32_t c[64];
+  if (f3 == 3) { c[f7] = a; c[f7 + 1] = b; }
+  if (f3 == 7)
+    for (uint32_t p = 0; p < c[38]; ++p)
+      for (uint32_t r = 0; r < c[37]; ++r)
+        memcpy((void*)(uintptr_t)(c[35] + p * c[42] + r * c[40]),
+               (void*)(uintptr_t)(c[34] + p * c[41] + r * c[39]), c[36] * 4);
+  return 0;
+}
+#endif
 static uint32_t rs = 99;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
 int main() {

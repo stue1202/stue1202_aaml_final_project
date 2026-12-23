@@ -52,7 +52,8 @@ static void drive() {
 }
 
 static void tick() {
-  t->clk = 0; t->eval();
+  // second half of the cycle: clk low, clk2x pulses once more
+  t->clk = 0; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
   // sample handshakes for this cycle
   bool ar = t->M_AXI_ARVALID && t->M_AXI_ARREADY;
   bool r  = t->M_AXI_RVALID && t->M_AXI_RREADY;
@@ -70,7 +71,7 @@ static void tick() {
   if (t->M_AXI_AWVALID && (awaddr & 3)) fail("AW unaligned");
   if (t->NPU_done) { ++done_pulses; last_out = t->NPU_out; }
 
-  t->clk = 1; t->eval();
+  t->clk = 1; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
   ++cyc;
 
   // update slave state
@@ -135,12 +136,10 @@ int main(int argc, char** argv) {
   if (argc > 2) rs = (uint32_t)atoi(argv[2]) * 2654435761u + 1;
   mem = load_hex(dir + "/mem.hex");
   expm = load_hex(dir + "/expect.hex");
-  // elementwise test if ew_params.txt exists, matrix-multiply test otherwise
   // copy-unit test if cp_params.txt exists
   bool cp = std::ifstream(dir + "/cp_params.txt").good();
-  bool ew = !cp && std::ifstream(dir + "/ew_params.txt").good();
-  std::vector<uint32_t> p = load_hex(dir + (cp ? "/cp_params.txt" : ew ? "/ew_params.txt" : "/params.txt"));
-  if (p.size() != (cp ? 9u : ew ? 19u : 15u) || mem.size() != expm.size()) fail("bad input files");
+  std::vector<uint32_t> p = load_hex(dir + (cp ? "/cp_params.txt" : "/params.txt"));
+  if (p.size() != (cp ? 9u : 15u) || mem.size() != expm.size()) fail("bad input files");
 
   t = new VNPU;
   t->rst_n = 0; t->NPU_start = 0;
@@ -152,19 +151,13 @@ int main(int argc, char** argv) {
   if (cmd(0, 5, 10, 20) != 35) fail("compute op");
 
   uint32_t npu_cycles = 0;
-  for (int run = 0; run < 2 && ew; ++run) {
-    for (int i = 0; i < 18; i += 2) cmd(3, 16 + i, p[i], p[i + 1]);
-    cmd(3, 43, p[18], 0);                         // EW_YSTRIDE
-    cmd(6, 0, 0, 0);                              // EW_START
-    npu_cycles = cmd(5, 0, 0, 0);                 // WAIT
-  }
   for (int run = 0; run < 2 && cp; ++run) {
     for (int i = 0; i < 8; i += 2) cmd(3, 34 + i, p[i], p[i + 1]);
     cmd(3, 42, p[8], 0);
     cmd(7, 0, 0, 0);                              // CP_START
     npu_cycles = cmd(5, 0, 0, 0);                 // WAIT
   }
-  for (int run = 0; run < 2 && !ew && !cp; ++run) {
+  for (int run = 0; run < 2 && !cp; ++run) {
     cmd(3, 0, p[0], p[1]);
     cmd(3, 2, p[2], p[3]);
     cmd(3, 4, p[4], p[5]);
@@ -173,6 +166,7 @@ int main(int argc, char** argv) {
     cmd(3, 10, p[10], p[11]);
     cmd(3, 12, p[12], p[13]);
     cmd(3, 14, p[14], 0);
+    cmd(3, 44, p[6], 64);                         // row / tile stride
     cmd(4, 0, 0, 0);
     npu_cycles = cmd(5, 0, 0, 0);
   }
@@ -193,10 +187,6 @@ int main(int argc, char** argv) {
   if (cp)
     printf("PASS  CP words=%u rows=%u planes=%u  npu_cycles=%u  rd_beats=%llu wr_beats=%llu\n",
            p[2], p[3], p[4], npu_cycles, (unsigned long long)rd_beats,
-           (unsigned long long)wr_beats);
-  else if (ew)
-    printf("PASS  EW R=%u D=%u  npu_cycles=%u  rd_beats=%llu wr_beats=%llu\n",
-           p[3], p[4], npu_cycles, (unsigned long long)rd_beats,
            (unsigned long long)wr_beats);
   else
     printf("PASS  M=%u K=%u N=%u  npu_cycles=%u  rd_beats=%llu wr_beats=%llu\n",

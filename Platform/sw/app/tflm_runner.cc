@@ -13,6 +13,7 @@
 #include "tensorflow/lite/micro/micro_profiler_interface.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#include "aaml_fuse.h"
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -125,6 +126,10 @@ void tflm_run_inference(void) {
     printf("AllocateTensors failed.\n");
     return;
   }
+  aaml_fuse_finalize();   // fusion plan and lookup tables
+  printf("NPU fusion: %u layer norms, %u attentions, %u FCs\n",
+         (unsigned)g_aaml_fused_ln, (unsigned)g_aaml_fused_att,
+         (unsigned)g_aaml_fused_fc);
 
   TfLiteTensor* input_0 = interpreter.input(0);
   TfLiteTensor* input_1 = interpreter.input(1);
