@@ -3,7 +3,8 @@
 // mm_array : int8 matrix-multiply engine (see NPU.v for the operation)
 //
 //   * 128-PE 1-D systolic array, 4 weight columns per pass, 4 bytes of W per
-//     clk (= the full AXI read bandwidth)
+//     slot. The issue / array / drain part advances once per slot = two clk
+//     cycles (clock enable `en`); AXI, buffers and requantisers run every clk
 //   * W stream -> FIFO -> ping-pong column buffers -> packed words -> PE 0
 //   * two drain chains -> two bit-exact requantisers -> double-buffered
 //     64-column output tile -> AXI write engine (one beat per clk)
@@ -12,7 +13,6 @@
 // -----------------------------------------------------------------------------
 module mm_array (
     input             clk,
-    input             clk2,
     input             rst_n,
     input             run_go,           // one-cycle start pulse
     input             running,
@@ -46,6 +46,10 @@ module mm_array (
     input             bvalid
 );
     localparam NPE = 128, AW = 28;
+
+    // slot enable: high in the second clk cycle of a slot
+    reg en = 1'b0;
+    always @(posedge clk) en <= ~en;
 
     // ------------------------------------------------------------------
     // derived configuration (several instructions separate CFG from START)
@@ -286,13 +290,13 @@ module mm_array (
     wire        blk_ok = (is_n[5:0] != 6'd0) || (is_blk < 6'd2) ||
                          ({1'b0, blocks_written} + 7'd1 >= {1'b0, is_blk});
     wire [12:0] is_nx  = {1'b0, is_n} + 13'd4;
-    assign      cb_rel = is_run && is_kl;
+    assign      cb_rel = en && is_run && is_kl;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             is_run <= 1'b0; is_fin <= 1'b1; is_ka <= 11'd0; is_n <= 12'd0; is_b <= 1'b0; gap <= 9'd0;
         end else if (run_go) begin
             is_run <= 1'b0; is_fin <= 1'b0; is_ka <= 11'd0; is_n <= 12'd0; is_b <= 1'b0; gap <= 9'd0;
-        end else begin
+        end else if (en) begin
             if (gap != 9'd0) gap <= gap - 9'd1;
             if (is_run) begin
                 is_ka <= is_ka + 11'd1;
@@ -319,7 +323,7 @@ module mm_array (
     reg  [10:0] h_ka;
     reg  [31:0] h_w;
     initial begin p_v = 0; h_f = 0; h_l = 0; end
-    always @(posedge clk) begin
+    always @(posedge clk) if (en) begin
         cbe_q <= cbe[{is_b, is_ka[1], is_ka[10:2]}];
         cbo_q <= cbo[{is_b, is_ka[1], is_ka[10:2]}];
         p_v   <= is_run && rst_n;
@@ -344,7 +348,7 @@ module mm_array (
     reg                q_v, q_f, q_pr;
     reg  signed [19:0] se [0:1];
     reg  signed [19:0] so [0:1];
-    always @(posedge clk) begin
+    always @(posedge clk) if (en) begin
         e2   <= $signed(p_e0) + $signed(p_e1);
         o2   <= $signed(p_o0) + $signed(p_o1);
         q_v  <= p_v; q_f <= p_f && !p_ka[0]; q_pr <= p_ka[1];
@@ -359,7 +363,9 @@ module mm_array (
     reg  [11:0] cc_n;
     wire        p_end = p_v && p_l && (p_ka[1:0] == 2'd3);
     initial hs = 10'd0;
-    always @(posedge clk) hs <= (run_go || !rst_n) ? 10'd0 : {hs[8:0], p_end};
+    always @(posedge clk)
+        if (run_go || !rst_n) hs <= 10'd0;
+        else if (en)          hs <= {hs[8:0], p_end};
     // hs[0] is high in cycle H
     wire        m_v  = p_end | hs[0] | hs[1] | hs[2];
     wire [ 1:0] m_c  = p_end ? 2'd0 : hs[0] ? 2'd1 : hs[1] ? 2'd2 : 2'd3;
@@ -371,14 +377,13 @@ module mm_array (
     reg         [31:0] cn [0:3];
     reg         [31:0] cc [0:3];
     integer i;
-    always @(posedge clk) begin
+    always @(posedge clk) if (run_go) cc_n <= 12'd0; else if (en) begin
         cprod  <= inoff * m_s;
         bias_q <= bias_mem[{cc_n[10:2], m_c}];
         m_c1   <= m_c;
         m_v1   <= m_v;
         if (m_v1) cn[m_c1] <= (c_hasb ? bias_q : 32'd0) + {{2{cprod[29]}}, cprod};
-        if (run_go)     cc_n <= 12'd0;
-        else if (hs[2]) cc_n <= cc_n + 12'd4;
+        if (hs[2]) cc_n <= cc_n + 12'd4;
         // column 0 one cycle early: with K = 4 its successor is already due
         if (hs[4]) cc[0] <= cn[0];
         if (hs[5]) for (i = 1; i < 4; i = i + 1) cc[i] <= cn[i];
@@ -387,14 +392,6 @@ module mm_array (
     // ------------------------------------------------------------------
     // systolic array
     // ------------------------------------------------------------------
-    // fast-clock phase: ph = 0 in the first half of a platform cycle
-    reg tg = 1'b0, tg_f = 1'b0, ph_g = 1'b0;
-    always @(posedge clk) tg <= ~tg;
-    always @(posedge clk2) begin
-        tg_f <= tg;
-        ph_g <= tg ^ tg_f;
-    end
-
     wire [31:0]   ch_w  [0:NPE];
     wire [10:0]   ch_ka [0:NPE];
     wire          ch_f  [0:NPE];
@@ -408,7 +405,7 @@ module mm_array (
     generate
         for (g = 0; g < NPE; g = g + 1) begin : pe
             fc_pe #(.AW(AW)) u_pe (
-                .clk(clk), .clk2(clk2), .ph_n(~ph_g),
+                .clk(clk), .ph_n(~en),
                 .in_w(ch_w[g]), .in_ka(ch_ka[g]), .in_first(ch_f[g]), .in_last(ch_l[g]),
                 .out_w(ch_w[g+1]), .out_ka(ch_ka[g+1]), .out_first(ch_f[g+1]), .out_last(ch_l[g+1]),
                 .ld_en(xw_en && (xw_row == g)), .ld_addr(xw_addr), .ld_data(xw_data),
@@ -427,7 +424,7 @@ module mm_array (
     reg  [11:0]   dr_n, dr_n_nx;
     wire          dr_go   = hs[5];           // cycle H+5
     wire          dr_last = ({1'b0, dr_cnt} == {c_m, 1'b0} - 9'd1);
-    always @(posedge clk) begin
+    always @(posedge clk) if (en) begin
         s0a <= sh0[0];
         s0b <= s0a;
     end
@@ -436,9 +433,9 @@ module mm_array (
             dr_act <= 1'b0; dr_cnt <= 8'd0; dr_n <= 12'd0; dr_n_nx <= 12'd0;
         end else if (run_go) begin
             dr_act <= 1'b0; dr_cnt <= 8'd0; dr_n <= 12'd0; dr_n_nx <= 12'd0;
-        end else if (dr_go) begin
+        end else if (en && dr_go) begin
             dr_act <= 1'b1; dr_cnt <= 8'd0; dr_n <= dr_n_nx; dr_n_nx <= dr_n_nx + 12'd4;
-        end else if (dr_act) begin
+        end else if (en && dr_act) begin
             dr_cnt <= dr_cnt + 8'd1;
             if (dr_last) dr_act <= 1'b0;
         end
@@ -456,7 +453,9 @@ module mm_array (
     reg  [31:0]    qi_a0, qi_a1, qi_c0, qi_c1;
     reg  [TW-1:0]  qi_t;
     initial qi_v = 1'b0;
-    always @(posedge clk) begin
+    // held for one slot, taken by the requantisers in its second clk cycle
+    wire qi_go = qi_v && en;
+    always @(posedge clk) if (en) begin
         qi_v  <= dr_act && !run_go && rst_n;
         qi_a0 <= {{(32-AW){s0b[AW-1]}}, s0b};
         qi_a1 <= {{(32-AW){sh1[0][AW-1]}}, sh1[0]};
@@ -469,11 +468,11 @@ module mm_array (
     wire [ 7:0]   rq_q0, rq_q1;
     wire [TW-1:0] rq_t;
     fc_requant #(.TAGW(TW)) u_rq0 (
-        .clk(clk), .rst_n(rst_n), .i_v(qi_v), .i_acc(qi_a0), .i_cc(qi_c0), .i_tag(qi_t),
+        .clk(clk), .rst_n(rst_n), .i_v(qi_go), .i_acc(qi_a0), .i_cc(qi_c0), .i_tag(qi_t),
         .mult(c_mult), .shift(c_shift), .out_off(c_outoff), .act_min(c_amin), .act_max(c_amax),
         .o_v(rq_v), .o_q(rq_q0), .o_tag(rq_t), .o_raw());
     fc_requant #(.TAGW(1)) u_rq1 (
-        .clk(clk), .rst_n(rst_n), .i_v(qi_v), .i_acc(qi_a1), .i_cc(qi_c1), .i_tag(1'b0),
+        .clk(clk), .rst_n(rst_n), .i_v(qi_go), .i_acc(qi_a1), .i_cc(qi_c1), .i_tag(1'b0),
         .mult(c_mult), .shift(c_shift), .out_off(c_outoff), .act_min(c_amin), .act_max(c_amax),
         .o_v(), .o_q(rq_q1), .o_tag(), .o_raw());
 

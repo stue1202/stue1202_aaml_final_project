@@ -43,14 +43,25 @@ assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
 
+// Storage. Timing: the write enable must not depend on pop_i / flush_i, which
+// come from the D-cache hit and branch logic and fan out to every entry. A push
+// during a flush only touches an entry that the reset pointers declare empty,
+// and Fetch_ctrl stops fetching at DEPTH-2, so a push never meets a full queue.
+always @(posedge clk_i or negedge rst_n) begin
+    if (~rst_n) begin
+        for (i = 0; i < DEPTH; i = i + 1) begin
+            ram_q[i] <= 0;
+        end
+    end else if (push_i) begin
+        ram_q[wr_ptr] <= data_i;
+    end
+end
+
 always @(posedge clk_i or negedge rst_n) begin
     if (~rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,7 +69,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 

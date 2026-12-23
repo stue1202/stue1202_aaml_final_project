@@ -52,8 +52,8 @@ static void drive() {
 }
 
 static void tick() {
-  // second half of the cycle: clk low, clk2x pulses once more
-  t->clk = 0; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
+  // second half of the cycle: clk low
+  t->clk = 0; t->eval();
   // sample handshakes for this cycle
   bool ar = t->M_AXI_ARVALID && t->M_AXI_ARREADY;
   bool r  = t->M_AXI_RVALID && t->M_AXI_RREADY;
@@ -71,7 +71,7 @@ static void tick() {
   if (t->M_AXI_AWVALID && (awaddr & 3)) fail("AW unaligned");
   if (t->NPU_done) { ++done_pulses; last_out = t->NPU_out; }
 
-  t->clk = 1; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
+  t->clk = 1; t->eval();
   ++cyc;
 
   // update slave state

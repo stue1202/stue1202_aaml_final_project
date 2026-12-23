@@ -16,9 +16,8 @@
 //   All addresses and strides are multiples of 4 bytes.
 //
 // Units (all share the one AXI master port, one unit runs at a time)
-//   * mm_array : 128-PE 1-D systolic array, 4 weight columns per pass, the PE
-//                DSPs run at 2 x clk (clk2x.v), so one 32-bit weight word is
-//                consumed per clk
+//   * mm_array : 128-PE 1-D systolic array, 4 weight columns per pass, one
+//                32-bit weight word is consumed every two clk cycles
 //   * ln_unit  : residual add + layer norm (11 TFLite operators)
 //   * sm_unit  : attention score mask + softmax
 //   * cp_unit  : strided word copy (embedding GATHER)
@@ -44,9 +43,6 @@
 //////////////////////////////////////////////////////////////////////////////////
 module NPU (
     input clk,
-`ifdef VERILATOR
-    input clk2x_sim,             // simulation only: 2 x clk (see clk2x.v)
-`endif
     input rst_n,
 
     // CPU Interface //
@@ -360,23 +356,14 @@ module NPU (
     // ------------------------------------------------------------------
     // matrix-multiply engine
     // ------------------------------------------------------------------
-    wire        clk2;
     wire        mm_own = !dbg_busy && !ew_running;
     wire        ar_v, aw_v, w_v, w_last_r;
     wire [31:0] ar_a, aw_a, w_d;
     wire [ 7:0] ar_l, aw_l;
     wire [ 3:0] w_strb_r;
 
-    clk2x u_clk2x (
-        .clk(clk),
-`ifdef VERILATOR
-        .clk2x_sim(clk2x_sim),
-`endif
-        .clk2(clk2)
-    );
-
     mm_array u_mm (
-        .clk(clk), .clk2(clk2), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n),
         .run_go(run_go), .running(running), .finish(run_finish),
         .c_x(c_x), .c_w(c_w), .c_b(c_b), .c_y(c_y), .c_m(c_m), .c_k(c_k), .c_n(c_n),
         .c_inoff(c_inoff), .c_outoff(c_outoff), .c_mult(c_mult), .c_shift(c_shift),

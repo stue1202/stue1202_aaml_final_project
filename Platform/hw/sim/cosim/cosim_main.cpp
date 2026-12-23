@@ -76,8 +76,8 @@ static void drive() {
   t->M_AXI_BVALID = b_cnt > 0;
 }
 static void tick() {
-  // second half of the cycle: clk low, clk2x pulses once more
-  t->clk = 0; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
+  // second half of the cycle: clk low
+  t->clk = 0; t->eval();
   bool ar = t->M_AXI_ARVALID && t->M_AXI_ARREADY, r = t->M_AXI_RVALID && t->M_AXI_RREADY;
   bool aw = t->M_AXI_AWVALID && t->M_AXI_AWREADY, w = t->M_AXI_WVALID && t->M_AXI_WREADY;
   bool b = t->M_AXI_BVALID && t->M_AXI_BREADY;
@@ -86,7 +86,7 @@ static void tick() {
   if (t->M_AXI_ARVALID && ((ara & 3) || (ara & 0xFFF) + 4 * (arl + 1) > 0x1000)) fail("bad AR");
   if (t->M_AXI_AWVALID && ((awa & 3) || (awa & 0xFFF) + 4 * (awl + 1) > 0x1000)) fail("bad AW");
   if (t->NPU_done) { ++done_pulses; last_out = t->NPU_out; }
-  t->clk = 1; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
+  t->clk = 1; t->eval();
   ++cyc;
   if (r) { Burst& f = arq.front(); if (f.beat == f.len) arq.pop_front(); else ++f.beat; }
   if (ar) arq.push_back({ara, arl, 0, cyc + (g_ideal ? 22 : 10 + (rnd() & 31))});
@@ -168,8 +168,10 @@ template <int K> struct W {
     if (fread(&h, 4, 1, g_f) != 1 || h != sz) { printf("ref dump out of step at op %d\n", g_op); exit(1); }
     std::vector<int8_t> ref(sz);
     if (fread(ref.data(), 1, sz, g_f) != sz) exit(1);
-    if (aaml_op_materialised(node)) {
+    const int valid = aaml_op_valid_rows(node);
+    if (valid) {
       ++g_cmp;
+      if (valid > 0) sz = (size_t)valid * o->dims->data[o->dims->size - 1];
       size_t bad = 0, first = 0;
       for (size_t i = 0; i < sz; ++i)
         if (ref[i] != ((int8_t*)o->data.raw)[i] && !bad++) first = i;
