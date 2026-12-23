@@ -31,8 +31,9 @@ TfLiteRegistration aaml_wrap(int op, const TfLiteRegistration& orig);
 // scratch), or by the first Eval if the application does not.
 void aaml_fuse_finalize(void);
 
-// false if the operator was folded into a macro (its output is not written)
-bool aaml_op_materialised(const TfLiteNode* node);
+// Rows of the operator's output that were written: 0 = folded into a macro,
+// 1 = only the first row is needed (constant attention, [CLS] tail), -1 = all
+int aaml_op_valid_rows(const TfLiteNode* node);
 
 extern uint32_t g_aaml_fused_ln, g_aaml_fused_att, g_aaml_fused_fc;
 extern bool g_aaml_fuse_enable;

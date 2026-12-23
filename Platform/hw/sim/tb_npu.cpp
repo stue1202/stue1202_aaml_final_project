@@ -52,8 +52,8 @@ static void drive() {
 }
 
 static void tick() {
-  // second half of the cycle: clk low, clk2x pulses once more
-  t->clk = 0; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
+  // second half of the cycle: clk low
+  t->clk = 0; t->eval();
   // sample handshakes for this cycle
   bool ar = t->M_AXI_ARVALID && t->M_AXI_ARREADY;
   bool r  = t->M_AXI_RVALID && t->M_AXI_RREADY;
@@ -71,7 +71,7 @@ static void tick() {
   if (t->M_AXI_AWVALID && (awaddr & 3)) fail("AW unaligned");
   if (t->NPU_done) { ++done_pulses; last_out = t->NPU_out; }
 
-  t->clk = 1; t->clk2x_sim = 1; t->eval(); t->clk2x_sim = 0; t->eval();
+  t->clk = 1; t->eval();
   ++cyc;
 
   // update slave state
@@ -138,8 +138,10 @@ int main(int argc, char** argv) {
   expm = load_hex(dir + "/expect.hex");
   // copy-unit test if cp_params.txt exists
   bool cp = std::ifstream(dir + "/cp_params.txt").good();
-  std::vector<uint32_t> p = load_hex(dir + (cp ? "/cp_params.txt" : "/params.txt"));
-  if (p.size() != (cp ? 9u : 15u) || mem.size() != expm.size()) fail("bad input files");
+  // feed-forward pair with zero-column skipping if pair_params.txt exists
+  bool pair = std::ifstream(dir + "/pair_params.txt").good();
+  std::vector<uint32_t> p = load_hex(dir + (cp ? "/cp_params.txt" : pair ? "/pair_params.txt" : "/params.txt"));
+  if (p.size() != (cp ? 9u : pair ? 31u : 15u) || mem.size() != expm.size()) fail("bad input files");
 
   t = new VNPU;
   t->rst_n = 0; t->NPU_start = 0;
@@ -157,7 +159,28 @@ int main(int argc, char** argv) {
     cmd(7, 0, 0, 0);                              // CP_START
     npu_cycles = cmd(5, 0, 0, 0);                 // WAIT
   }
-  for (int run = 0; run < 2 && !cp; ++run) {
+  // {FC, mode bits of config 15}: record, then skip with / without the grouped
+  // weights, with X from the previous run or (second run in a row) from memory
+  static const int seq[][2] = {{0, 4}, {1, 24}, {1, 24}, {1, 8}, {0, 4}, {1, 8}, {0, 4}, {1, 24}, {0, 0}, {1, 0}};
+  uint32_t pc[10] = {0}; unsigned long long pr[10] = {0};
+  for (int run = 0; run < 10 && pair; ++run) {
+    const uint32_t* q = &p[15 * seq[run][0]];
+    for (uint32_t i = 0; i < q[4] * q[6]; i += 4) mem[(q[3] + i) >> 2] = rnd();   // must be rewritten
+    for (int i = 0; i < 14; i += 2) cmd(3, i, q[i], q[i + 1]);
+    cmd(3, 14, q[14], seq[run][1]);
+    cmd(3, 44, q[6], 64);
+    cmd(3, 46, seq[run][1] & 16 ? p[30] : 0, 0);
+    unsigned long long r0 = rd_beats;
+    cmd(4, 0, 0, 0);
+    pc[run] = cmd(5, 0, 0, 0); pr[run] = rd_beats - r0;
+    for (uint32_t i = 0; i < q[4] * q[6]; i += 4)
+      if (mem[(q[3] + i) >> 2] != expm[(q[3] + i) >> 2]) {
+        printf("FAIL pair run %d (fc %d mode %d): byte %u got %08x exp %08x\n", run, seq[run][0], seq[run][1], i,
+               mem[(q[3] + i) >> 2], expm[(q[3] + i) >> 2]);
+        return 1;
+      }
+  }
+  for (int run = 0; run < 2 && !cp && !pair; ++run) {
     cmd(3, 0, p[0], p[1]);
     cmd(3, 2, p[2], p[3]);
     cmd(3, 4, p[4], p[5]);
@@ -184,7 +207,10 @@ int main(int argc, char** argv) {
     }
   }
   if (errs) { printf("FAIL %zu word mismatches\n", errs); return 1; }
-  if (cp)
+  if (pair)
+    printf("PASS  pair  FC2 cycles/read beats: grouped+tap %u/%llu grouped %u/%llu dense %u/%llu dense+rec %u/%llu plain %u/%llu\n",
+           pc[1], pr[1], pc[2], pr[2], pc[3], pr[3], pc[5], pr[5], pc[9], pr[9]);
+  else if (cp)
     printf("PASS  CP words=%u rows=%u planes=%u  npu_cycles=%u  rd_beats=%llu wr_beats=%llu\n",
            p[2], p[3], p[4], npu_cycles, (unsigned long long)rd_beats,
            (unsigned long long)wr_beats);

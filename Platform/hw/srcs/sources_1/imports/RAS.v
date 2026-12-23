@@ -57,7 +57,9 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+// Timing: return prediction is disabled. Every return takes the path of an
+// unpredicted one (resolved in EX, see EX_jalr_needs_flush in Backend_top.v).
+assign predict_valid_o = 1'b0;
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin

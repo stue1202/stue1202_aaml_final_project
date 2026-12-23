@@ -39,6 +39,7 @@ module ln_unit (
     input      [31:0] p_addr,
     input      [ 9:0] rows,          // 1..1023
     input      [ 9:0] cols,          // bytes
+    input      [ 1:0] rep,           // {B, A} is a single row used for every row (at most one)
 
     output reg        arvalid,
     output reg [31:0] araddr,
@@ -101,12 +102,21 @@ module ln_unit (
                     q_left <= {4'd0, rw};
                     case (q_sg)
                         SG_P: begin q_sg <= SG_A; q_addr <= q_a; end
-                        SG_A: begin q_sg <= SG_B; q_addr <= q_b; q_a <= q_a + {22'd0, cols}; end
+                        SG_A: begin
+                            q_a <= q_a + {22'd0, cols};
+                            if (rep[1] && q_row != 10'd0) begin      // B stays in its buffer
+                                q_addr <= q_a + {22'd0, cols};
+                                q_row  <= q_row + 10'd1;
+                                q_sg   <= (q_row == rows - 10'd1) ? SG_X : SG_A;
+                            end else begin
+                                q_sg <= SG_B; q_addr <= q_b;
+                            end
+                        end
                         default: begin
                             q_b    <= q_b + {22'd0, cols};
-                            q_addr <= q_a;
+                            q_addr <= rep[0] ? q_b + {22'd0, cols} : q_a;
                             q_row  <= q_row + 10'd1;
-                            q_sg   <= (q_row == rows - 10'd1) ? SG_X : SG_A;
+                            q_sg   <= (q_row == rows - 10'd1) ? SG_X : rep[0] ? SG_B : SG_A;
                         end
                     endcase
                 end else begin
@@ -119,9 +129,13 @@ module ln_unit (
                 if (v_last) begin
                     case (v_sg)
                         SG_P: v_sg <= SG_A;
-                        SG_A: v_sg <= SG_B;
-                        default: begin
+                        SG_A: if (rep[1] && v_row != 10'd0) begin
                             v_sg        <= (v_row == rows - 10'd1) ? SG_X : SG_A;
+                            v_row       <= v_row + 10'd1;
+                            rows_loaded <= rows_loaded + 10'd1;
+                        end else v_sg <= SG_B;
+                        default: begin
+                            v_sg        <= (v_row == rows - 10'd1) ? SG_X : rep[0] ? SG_B : SG_A;
                             v_row       <= v_row + 10'd1;
                             rows_loaded <= rows_loaded + 10'd1;
                         end
@@ -147,8 +161,8 @@ module ln_unit (
     (* ram_style = "block" *) reg [31:0] ra_mem [0:255];
     (* ram_style = "block" *) reg [31:0] rb_mem [0:255];
     always @(posedge clk) begin
-        if (rbeat && v_sg == SG_A) ra_mem[{v_row[0], v_idx[6:0]}] <= rdata;
-        if (rbeat && v_sg == SG_B) rb_mem[{v_row[0], v_idx[6:0]}] <= rdata;
+        if (rbeat && v_sg == SG_A) ra_mem[{v_row[0] && !rep[0], v_idx[6:0]}] <= rdata;
+        if (rbeat && v_sg == SG_B) rb_mem[{v_row[0] && !rep[1], v_idx[6:0]}] <= rdata;
     end
 
     // ------------------------------------------------------------------
@@ -254,8 +268,8 @@ module ln_unit (
     reg [ 7:0] a2, b2;
     reg signed [31:0] s0sum;
     always @(posedge clk) begin
-        ra_q <= ra_mem[{t[0], c[8:2]}];
-        rb_q <= rb_mem[{t[0], c[8:2]}];
+        ra_q <= ra_mem[{t[0] && !rep[0], c[8:2]}];
+        rb_q <= rb_mem[{t[0] && !rep[1], c[8:2]}];
         l1   <= c[1:0];
         a2   <= lane(ra_q, l1);
         b2   <= lane(rb_q, l1);

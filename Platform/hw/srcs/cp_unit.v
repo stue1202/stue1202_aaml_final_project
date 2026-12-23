@@ -72,8 +72,12 @@ module cp_unit (
     wire [ 6:0] r_l1   = (r_left < 16'd64) ? r_left[6:0] : 7'd64;
     wire [ 6:0] r_len  = ({4'd0, r_l1} > r_to4k) ? r_to4k[6:0] : r_l1;
     reg  [ 1:0] ar_out;
-    wire        ar_ok  = busy && !r_done && !arvalid && ar_out < 2'd2 &&
-                         ({1'b0, cnt} + {1'b0, infl} + {3'd0, r_len} <= 10'd256);
+    // burst address / length are registered one cycle before they are used
+    reg  [31:0] r_addr_q;
+    reg  [ 6:0] r_len_q;
+    reg         r_rdy;
+    wire        ar_ok  = busy && r_rdy && !r_done && !arvalid && ar_out < 2'd2 &&
+                         ({1'b0, cnt} + {1'b0, infl} + {3'd0, r_len_q} <= 10'd256);
 
     // ------------------------------------------------------------------
     // writer walker
@@ -90,8 +94,15 @@ module cp_unit (
     reg  [ 6:0] beats;
     reg  [ 1:0] ws;
     localparam WS_IDLE = 2'd0, WS_AW = 2'd1, WS_W = 2'd2;
-    wire        aw_ok  = busy && !w_done && ws == WS_IDLE && b_pend < 2'd2 &&
-                         cnt >= {2'd0, w_len};
+    reg  [31:0] w_addr_q;
+    reg  [ 6:0] w_len_q;
+    reg         w_rdy;
+    wire        aw_ok  = busy && w_rdy && !w_done && ws == WS_IDLE && b_pend < 2'd2 &&
+                         cnt >= {2'd0, w_len_q};
+    always @(posedge clk) begin
+        r_addr_q <= r_addr; r_len_q <= r_len; r_rdy <= busy && !ar_ok;
+        w_addr_q <= w_addr; w_len_q <= w_len; w_rdy <= busy && !aw_ok;
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -105,7 +116,7 @@ module cp_unit (
             ar_out <= 2'd0; b_pend <= 2'd0; beats <= 7'd0; ws <= WS_IDLE;
         end else begin
             cnt  <= cnt + (rbeat ? 9'd1 : 9'd0) - (wbeat ? 9'd1 : 9'd0);
-            infl <= infl + (ar_ok ? {2'd0, r_len} : 9'd0) - (rbeat ? 9'd1 : 9'd0);
+            infl <= infl + (ar_ok ? {2'd0, r_len_q} : 9'd0) - (rbeat ? 9'd1 : 9'd0);
             ar_out <= ar_out + (ar_ok ? 2'd1 : 2'd0) - ((rbeat && rlast) ? 2'd1 : 2'd0);
             b_pend <= b_pend + ((awvalid && awready) ? 2'd1 : 2'd0) - (bvalid ? 2'd1 : 2'd0);
             if (rbeat) wp <= wp + 8'd1;
@@ -122,9 +133,9 @@ module cp_unit (
             if (arvalid && arready) arvalid <= 1'b0;
             if (ar_ok) begin
                 arvalid <= 1'b1;
-                araddr  <= r_addr;
-                arlen   <= {1'b0, r_len} - 8'd1;
-                if (r_off + {9'd0, r_len} == words) begin
+                araddr  <= r_addr_q;
+                arlen   <= {1'b0, r_len_q} - 8'd1;
+                if (r_off + {9'd0, r_len_q} == words) begin
                     r_off <= 16'd0;
                     if (r_r == rows - 16'd1) begin
                         r_r <= 16'd0;
@@ -137,7 +148,7 @@ module cp_unit (
                         r_row <= r_row + sstride;
                     end
                 end else begin
-                    r_off <= r_off + {9'd0, r_len};
+                    r_off <= r_off + {9'd0, r_len_q};
                 end
             end
 
@@ -145,11 +156,11 @@ module cp_unit (
             case (ws)
                 WS_IDLE: if (aw_ok) begin
                     awvalid <= 1'b1;
-                    awaddr  <= w_addr;
-                    awlen   <= {1'b0, w_len} - 8'd1;
-                    beats   <= w_len;
+                    awaddr  <= w_addr_q;
+                    awlen   <= {1'b0, w_len_q} - 8'd1;
+                    beats   <= w_len_q;
                     ws      <= WS_AW;
-                    if (w_off + {9'd0, w_len} == words) begin
+                    if (w_off + {9'd0, w_len_q} == words) begin
                         w_off <= 16'd0;
                         if (w_r == rows - 16'd1) begin
                             w_r <= 16'd0;
@@ -162,7 +173,7 @@ module cp_unit (
                             w_row <= w_row + dstride;
                         end
                     end else begin
-                        w_off <= w_off + {9'd0, w_len};
+                        w_off <= w_off + {9'd0, w_len_q};
                     end
                 end
                 WS_AW: if (awready) begin

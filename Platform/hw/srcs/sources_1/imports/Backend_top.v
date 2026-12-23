@@ -202,7 +202,10 @@ PipelineCtrl m_PipelineCtrl(
     .mem_busy_i     (mem_pending_now_or_soon), .mem_busy_reg_i (mem_busy),
     .mem_writeback_valid_i (mem_writeback_valid),
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
-    .mem_confirmed_hit_i (mem_confirmed_hit),
+    // Timing: the D-cache hit result is not used for admission. It only ever let
+    // a second memory access start behind a hit; without it that access waits
+    // until the first one is done, as it already does behind a miss.
+    .mem_confirmed_hit_i (1'b0),
     .ID_load_use_hazard_i (ID_reads_pending_load),
     .ras_redirect_valid_i (ras_predict_valid),
 
