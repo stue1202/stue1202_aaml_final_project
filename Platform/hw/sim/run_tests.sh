@@ -79,6 +79,36 @@ for c in "${CP_CASES[@]}"; do
   throttle; run_case "cp_$seed" "$seed" gen_cp_test.py "$@" &
 done
 wait
+# feed-forward pairs with zero-column skipping: limits of the grouped weight
+# read (1024 live columns), of the bank space for X (1532) and of K (512)
+PAIR_CASES=(
+  "301 --m 125 --k 64 --n 64 --live 0"
+  "302 --m 5 --k 16 --n 32 --live 1"
+  "303 --m 125 --k 512 --n 64 --live 1024"
+  "304 --m 125 --k 64 --n 64 --live 1025"
+  "305 --m 3 --k 32 --n 64 --live 1532"
+  "306 --m 3 --k 32 --n 64 --live 1533"
+  "307 --m 2 --k 32 --n 32 --live 2048"
+  "308 --m 1 --k 512 --n 512 --live 200"
+  "309 --m 1 --k 64 --n 64 --live 1100"
+  "310 --m 1 --k 64 --n 64 --live 0"
+  "311 --m 128 --k 128 --n 96 --live 333"
+  "312 --m 7 --k 516 --n 64 --live 500"
+  "313 --m 4 --k 64 --mid 256 --n 64 --live 100"
+  "314 --m 33 --k 16 --mid 1028 --n 160 --live 515"
+  "315 --m 3 --k 8 --mid 100 --n 32 --live 37"
+  "316 --m 125 --k 64 --n 64 --live 1024 --runs"
+  "317 --m 9 --k 32 --n 128 --live 130 --runs"
+  "318 --m 1 --k 4 --mid 4 --n 32 --live 1"
+  "319 --m 126 --k 32 --n 512 --live 5"
+  "320 --m 64 --k 512 --n 512 --live 701"
+)
+for c in "${PAIR_CASES[@]}"; do
+  set -- $c
+  seed=$1; shift 1
+  throttle; run_case "pair_$seed" "$seed" gen_pair_test.py "$@" &
+done
+wait
 # ln_unit / sm_unit and the strided / transposed matmul outputs are checked
 # with the real model by sim/cosim (see cosim/run.sh)
 [ ! -e "$W/failed" ]

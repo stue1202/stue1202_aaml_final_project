@@ -52,6 +52,9 @@ struct OpRec {
   int16_t macro;          // index into g_ln / g_att
   int16_t in[3];
   int16_t out;
+  int8_t zero;            // kMmRecord / kMmSkip / kMmGather for an FC -> FC pair
+  int8_t wg;              // kMmGather: index into g_wg
+  int16_t ln;             // constant-attention projection: LN macro reading it, -1 = none
   int16_t rows;           // rows needed by the graph (0 = all, 1 = [CLS] only)
 };
 
@@ -72,7 +75,10 @@ const int kMaxLn = 20, kMaxAtt = 10;
 const int kSeq = 128;                     // padded sequence length
 const int kHeads = 8, kHead = 64, kDim = 512;
 
-struct LnMacro { int a, b, y, rows, cols; };
+struct LnMacro {
+  int a, b, y, rows, cols;
+  int rep;                // this inference: 1 = only row 0 of a was written (same for all rows), 2 = b
+};
 struct Rq { int32_t mult; int shift; };
 struct AttMacro {
   int fc[3];              // op index of K, Q, V projections
@@ -99,6 +105,32 @@ alignas(128) int8_t g_sq[kHeads * kSeq * kHead];
 alignas(128) int8_t g_sv[kHeads * kHead * kSeq];
 alignas(128) int8_t g_ss[kHeads * kSeq * kSeq];
 alignas(128) int8_t g_sa[kHeads * kSeq * kSeq];
+
+// Second copy of the weights of the FCs that skip zero columns, grouped by input
+// column (hw/srcs/mm_array.v): W'[n / 32][k][n % 32]. Built once during setup.
+const int kMaxWg = 8, kWgK = 2048, kWgN = 512;
+alignas(4096) int8_t g_wg[kMaxWg][kWgK * kWgN];
+int g_nwg = 0;
+
+void build_wg(const int8_t* w, int8_t* dst) {
+  for (int b = 0; b < kWgN; b += 32)
+    for (int n = b; n < b + 32; n += 4) {
+      const uint32_t* s[4];
+      for (int i = 0; i < 4; ++i) s[i] = reinterpret_cast<const uint32_t*>(w + (n + i) * kWgK);
+      uint32_t* d = reinterpret_cast<uint32_t*>(dst + b * kWgK + (n - b));
+      for (int k = 0; k < kWgK / 4; ++k, d += 32) {        // 4 x 4 byte transpose
+        const uint32_t a0 = s[0][k], a1 = s[1][k], a2 = s[2][k], a3 = s[3][k];
+        const uint32_t l0 = (a0 & 0x00FF00FFu) | ((a1 & 0x00FF00FFu) << 8);
+        const uint32_t h0 = ((a0 >> 8) & 0x00FF00FFu) | (a1 & 0xFF00FF00u);
+        const uint32_t l1 = (a2 & 0x00FF00FFu) | ((a3 & 0x00FF00FFu) << 8);
+        const uint32_t h1 = ((a2 >> 8) & 0x00FF00FFu) | (a3 & 0xFF00FF00u);
+        d[0]  = (l0 & 0xFFFFu) | (l1 << 16);
+        d[8]  = (h0 & 0xFFFFu) | (h1 << 16);
+        d[16] = (l0 >> 16) | (l1 & 0xFFFF0000u);
+        d[24] = (h0 >> 16) | (h1 & 0xFFFF0000u);
+      }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // recording
@@ -127,6 +159,9 @@ void record_op(int kind, TfLiteContext* context, TfLiteNode* node) {
   o.action = kRunKernel;
   o.macro = -1;
   o.rows = 0;
+  o.ln = -1;
+  o.zero = 0;
+  o.wg = 0;
   for (int i = 0; i < 3; ++i) {
     o.in[i] = -1;
     if (i < node->inputs->size && node->inputs->data[i] >= 0) {
@@ -500,18 +535,20 @@ void run_ln(TfLiteContext* c, const LnMacro& L, const uint32_t* p) {
   const uint32_t sz = (uint32_t)(L.rows * L.cols);
   // rows are written after they have been read; an output that starts above
   // an overlapping input would overwrite rows that are still needed
-  const bool bad = (y > a && y < a + sz) || (y > b && y < b + sz);
+  // (a repeated row is read once, before the first output row is written)
+  const bool bad = (L.rep != 1 && y > a && y < a + sz) || (L.rep != 2 && y > b && y < b + sz);
   int8_t* dst = bad ? g_ss : y;
-  npu_ln_run(a, b, dst, p, L.rows, L.cols);
+  npu_ln_run(a, b, dst, p, L.rows, L.cols, L.rep);
   if (bad) npu_cp_run(dst, y, (int)(sz / 4), 1, 1, 0, 0, 0, 0);
 }
 
 void fc_launch(TfLiteContext* c, const OpRec& o, int8_t* y, int m, int k, int n,
-               bool keep_x, bool trn, int rstride, int tstride) {
+               bool keep_x, bool trn, int rstride, int tstride, int zero = 0) {
   const auto* d = static_cast<const tflite::OpDataFullyConnected*>(o.node->user_data);
   npu_mm_config(m, k, n, -d->input_zero_point, -d->filter_zero_point, d->output_zero_point,
                 d->output_multiplier, d->output_shift, d->output_activation_min,
-                d->output_activation_max, o.in[2] >= 0, keep_x, trn, rstride, tstride);
+                d->output_activation_max, o.in[2] >= 0, keep_x, trn, rstride, tstride, zero);
+  if (zero & kMmGather) npu_mm_grouped(g_wg[o.wg]);
   npu_mm_start(tdata<int8_t>(c, o.in[0]), static_cast<const int8_t*>(g_t[o.in[1]].cdata),
                o.in[2] >= 0 ? static_cast<const int32_t*>(g_t[o.in[2]].cdata) : nullptr, y);
   npu_wait();
@@ -717,8 +754,13 @@ TfLiteStatus plan_eval(int kind, TfLiteContext* c, TfLiteNode* node) {
       const int rows = g_t[o.in[0]].flat / w.dims[1], n = w.dims[0];
       const bool same = o.macro >= 0 && g_att[o.macro].one_row;   // identical input rows
       int8_t* y = tdata<int8_t>(c, o.out);
-      fc_launch(c, o, y, same || o.rows ? 1 : rows, w.dims[1], n, false, false, n, 64);
-      if (same && !o.rows) npu_cp_run(y, y + n, n / 4, rows - 1, 1, 0, n, 0, 0);
+      fc_launch(c, o, y, same || o.rows ? 1 : rows, w.dims[1], n, false, false, n, 64, same ? 0 : o.zero);
+      if (o.ln >= 0) {                    // the LN repeats the row
+        LnMacro& L = g_ln[o.ln];
+        L.rep = !same || L.rows == 1 ? 0 : L.a == o.out ? 1 : 2;
+      } else if (same && !o.rows) {
+        npu_cp_run(y, y + n, n / 4, rows - 1, 1, 0, n, 0, 0);
+      }
       return kTfLiteOk;
     }
     case kRunGather:
@@ -858,6 +900,32 @@ void make_plan() {
   if (g_nln && g_ctx)
     for (int i = 0; i < g_nops; ++i)
       if (g_ops[i].kind == kAamlSlice) plan_cls_row(i);
+  for (int k = 0; k < g_natt; ++k) {
+    if (g_att[k].proj < 0) continue;
+    OpRec& p = g_ops[g_att[k].proj];
+    for (int l = 0; l < g_nln; ++l)
+      if ((g_ln[l].a == p.out) != (g_ln[l].b == p.out) && num_consumers(p.out) == 1) p.ln = (int16_t)l;
+  }
+  g_nwg = 0;
+  // FC -> FC (feed-forward): columns of the intermediate result that are zero in
+  // every row are recorded by the first FC and left out of the second one
+  for (int i = 0; i < g_nops; ++i) {
+    if (g_ops[i].kind != kAamlFc || g_ops[i].action != kRunFc || g_ops[i].macro >= 0) continue;
+    const int f = private_fc(g_ops[i].in[0]);
+    if (f < 0 || g_ops[f].macro >= 0 || g_ops[f].rows != g_ops[i].rows) continue;
+    const auto* a = static_cast<const tflite::OpDataFullyConnected*>(g_ops[f].node->user_data);
+    const auto* b = static_cast<const tflite::OpDataFullyConnected*>(g_ops[i].node->user_data);
+    const int n = g_t[g_ops[f].in[1]].dims[0], k = g_t[g_ops[i].in[1]].dims[1];
+    if (n != k || (n & 3) || b->filter_zero_point != 0 || a->output_zero_point != b->input_zero_point)
+      continue;
+    g_ops[f].zero = kMmRecord;
+    g_ops[i].zero = kMmSkip;
+    if (g_nwg < kMaxWg && f == i - 1 && k == kWgK && g_t[g_ops[i].in[1]].dims[0] == kWgN) {
+      build_wg(static_cast<const int8_t*>(g_t[g_ops[i].in[1]].cdata), g_wg[g_nwg]);
+      g_ops[i].wg = (int8_t)g_nwg++;
+      g_ops[i].zero = kMmSkip | kMmGather;
+    }
+  }
   for (int i = 0; i < g_nops; ++i) {
     OpRec& o = g_ops[i];
     if (g_nln && o.kind == kAamlGather && gather_ok(o)) o.action = kRunGather;
@@ -893,6 +961,7 @@ int aaml_op_valid_rows(const TfLiteNode* node) {
     if (g_ops[i].node != node) continue;
     if (g_ops[i].action == kNop) return 0;
     if (g_ops[i].action == kRunAtt && g_att[g_ops[i].macro].one_row) return 1;
+    if (g_ops[i].ln >= 0 && g_ln[g_ops[i].ln].rep) return 1;
     return g_ops[i].rows ? g_ops[i].rows : -1;
   }
   return -1;

@@ -48,6 +48,7 @@ module fc_pe #(parameter AW = 28) (
     input               ld_en,
     input      [ 8:0]   ld_addr,
     input      [31:0]   ld_data,
+    input      [ 3:0]   ld_be,
 
     // drain chains
     input      [AW-1:0] sh_in0,
@@ -64,7 +65,10 @@ module fc_pe #(parameter AW = 28) (
     initial ph = 1'b0;
     always @(posedge clk) ph <= ph_n;
     always @(posedge clk) begin
-        if (ld_en) bank[ld_addr] <= ld_data;
+        if (ld_en && ld_be[0]) bank[ld_addr][ 7: 0] <= ld_data[ 7: 0];
+        if (ld_en && ld_be[1]) bank[ld_addr][15: 8] <= ld_data[15: 8];
+        if (ld_en && ld_be[2]) bank[ld_addr][23:16] <= ld_data[23:16];
+        if (ld_en && ld_be[3]) bank[ld_addr][31:24] <= ld_data[31:24];
         if (ph) rdw <= bank[in_ka[10:2]];
     end
     always @(posedge clk) if (ph) begin

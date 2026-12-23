@@ -168,21 +168,28 @@ static inline void npu_wait() {
 // Shape, quantisation and output layout shared by all launches that follow.
 //   keep_x : reuse the X operand of the previous run
 //   trn    : each 64-column tile is written transposed (64 rows of M bytes)
+//   zero   : kMmRecord  = remember which output columns are zero in all M rows
+//            kMmSkip    = X is the output of the last recording run (same M,
+//                         K = its N, w_off = 0): leave its zero columns out
 //   rstride: bytes between output rows (0 = N), tstride: bytes between tiles
+enum { kMmRecord = 4, kMmSkip = 8, kMmGather = 16 };
 static inline void npu_mm_config(int m, int k, int n, int32_t in_off,
                                  int32_t w_off, int32_t out_off, int32_t mult,
                                  int shift, int32_t act_min, int32_t act_max,
                                  bool has_bias, bool keep_x = false,
                                  bool trn = false, int rstride = 0,
-                                 int tstride = 64) {
+                                 int tstride = 64, int zero = 0) {
   NPU_FC_INSN(3, 4, m, k);
   NPU_FC_INSN(3, 6, n, in_off);
   NPU_FC_INSN(3, 8, out_off, mult);
   NPU_FC_INSN(3, 10, shift, act_min);
   NPU_FC_INSN(3, 12, act_max, has_bias ? 1 : 0);
-  NPU_FC_INSN(3, 14, w_off, (keep_x ? 1 : 0) | (trn ? 2 : 0));
+  NPU_FC_INSN(3, 14, w_off, (keep_x ? 1 : 0) | (trn ? 2 : 0) | zero);
   NPU_FC_INSN(3, 44, rstride ? rstride : n, tstride);
 }
+
+// kMmGather: address of the second copy of W, grouped by input column.
+static inline void npu_mm_grouped(const int8_t* wg) { NPU_FC_INSN(3, 46, NPU_ADDR(wg), 0); }
 
 // Starts one product (no cache maintenance, returns immediately).
 static inline void npu_mm_start(const int8_t* x, const int8_t* w,
@@ -230,8 +237,8 @@ static inline void npu_unit_cfg(const void* a, const void* b, void* y,
   NPU_FC_INSN(3, 20, rows, cols);
 }
 static inline void npu_ln_run(const int8_t* a, const int8_t* b, int8_t* y,
-                              const uint32_t* p, int rows, int cols) {
-  npu_unit_cfg(a, b, y, p, rows, cols);
+                              const uint32_t* p, int rows, int cols, int rep = 0) {
+  npu_unit_cfg(a, b, y, p, rows, cols | (rep << 16));   // rep bit 0 / 1: a / b is one row
   NPU_FC_INSN(6, 0, 0, 0);
   npu_wait();
 }

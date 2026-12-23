@@ -30,9 +30,11 @@
 //                         0 X  1 W  2 B  3 Y  4 M  5 K  6 N  7 in_off
 //                         8 out_off  9 mult  10 shift  11 act_min
 //                         12 act_max 13 flags(bit0 = has_bias)  14 w_off
-//                         15 {transposed output tiles, keep X banks}
+//                         15 {drop / record all-zero columns, transposed output
+//                            tiles, keep X banks}
 //                         44 output row stride  45 output tile stride (bytes)
 //                         16 A 17 B 18 Y 19 params 20 rows 21 cols (LN / SM unit)
+//                            21 bit 16 / 17: A / B is one row used for all rows (LN)
 //                         34 CP_SRC 35 CP_DST 36 words 37 rows 38 planes
 //                         39 sstride 40 dstride 41 splane 42 dplane (cp_unit.v)
 //   funct3 4 : START    launch a matrix-multiply run (returns immediately)
@@ -130,12 +132,16 @@ module NPU (
     reg [11:0] c_k, c_n;
     reg [31:0] c_inoff, c_outoff, c_mult, c_shift, c_amin, c_amax, c_woff;
     reg        c_hasb;
+    reg        c_rec, c_skip;                           // record / drop all-zero columns
+    reg        c_gat;                                   // live columns: W may be read from c_wg
+    reg [31:0] c_wg;                                    // W grouped by column, see mm_array
     reg        c_keepx, c_trn;                          // reuse X banks / transposed output tiles
     reg [15:0] c_rstr, c_tstr;                          // output row / tile strides (bytes)
     // layer-norm / softmax unit configuration
     reg [31:0] e_a, e_b, e_y, e_p;
     reg [10:0] e_rows;
     reg [ 9:0] e_cols;
+    reg [ 1:0] e_rep;                                   // LN: operand A / B is one repeated row
     reg [31:0] k_src, k_dst, k_ss, k_ds, k_sp, k_dp;     // copy unit
     reg [15:0] k_words, k_rows, k_planes;
 
@@ -156,13 +162,13 @@ module NPU (
             6'd12: c_amax   <= v;
             6'd13: c_hasb   <= v[0];
             6'd14: c_woff   <= v;
-            6'd15: begin c_keepx <= v[0]; c_trn <= v[1]; end
+            6'd15: begin c_keepx <= v[0]; c_trn <= v[1]; c_rec <= v[2]; c_skip <= v[3]; c_gat <= v[4]; end
             6'd16: e_a      <= v;
             6'd17: e_b      <= v;
             6'd18: e_y      <= v;
             6'd19: e_p      <= v;
             6'd20: e_rows   <= v[10:0];
-            6'd21: e_cols   <= v[9:0];
+            6'd21: begin e_cols <= v[9:0]; e_rep <= v[17:16]; end
             6'd34: k_src    <= v;
             6'd35: k_dst    <= v;
             6'd36: k_words  <= v[15:0];
@@ -174,6 +180,7 @@ module NPU (
             6'd42: k_dp     <= v;
             6'd44: c_rstr   <= v[15:0];
             6'd45: c_tstr   <= v[15:0];
+            6'd46: c_wg     <= v;
             default: ;
         endcase
     endtask
@@ -223,7 +230,7 @@ module NPU (
             c_m <= 8'd1;  c_k <= 12'd4; c_n <= 12'd4;
             c_inoff <= 32'd0; c_outoff <= 32'd0; c_mult <= 32'd0; c_shift <= 32'd0;
             c_amin <= 32'hFFFF_FF80; c_amax <= 32'd127; c_hasb <= 1'b0; c_woff <= 32'd0;
-            c_keepx <= 1'b0; c_trn <= 1'b0; c_rstr <= 16'd0; c_tstr <= 16'd64;
+            c_keepx <= 1'b0; c_trn <= 1'b0; c_rec <= 1'b0; c_skip <= 1'b0; c_gat <= 1'b0; c_wg <= 32'd0; c_rstr <= 16'd0; c_tstr <= 16'd64;
         end else begin
             NPU_done  <= 1'b0;
             run_go    <= 1'b0;
@@ -368,7 +375,8 @@ module NPU (
         .c_x(c_x), .c_w(c_w), .c_b(c_b), .c_y(c_y), .c_m(c_m), .c_k(c_k), .c_n(c_n),
         .c_inoff(c_inoff), .c_outoff(c_outoff), .c_mult(c_mult), .c_shift(c_shift),
         .c_amin(c_amin), .c_amax(c_amax), .c_woff(c_woff), .c_hasb(c_hasb),
-        .c_keepx(c_keepx), .c_trn(c_trn), .c_rstr(c_rstr), .c_tstr(c_tstr),
+        .c_keepx(c_keepx), .c_trn(c_trn), .c_rec(c_rec), .c_skip(c_skip),
+        .c_gat(c_gat), .c_wg(c_wg), .c_rstr(c_rstr), .c_tstr(c_tstr),
         .arvalid(ar_v), .araddr(ar_a), .arlen(ar_l), .arready(M_AXI_ARREADY && mm_own),
         .rvalid(M_AXI_RVALID && mm_own), .rdata(M_AXI_RDATA), .rlast(M_AXI_RLAST),
         .awvalid(aw_v), .awaddr(aw_a), .awlen(aw_l), .awready(M_AXI_AWREADY && mm_own),
@@ -402,7 +410,7 @@ module NPU (
 
     ln_unit u_ln (
         .clk    (clk), .rst_n  (rst_n), .go (u_go[0]), .busy (u_busy[0]),
-        .a_addr (e_a), .b_addr (e_b), .y_addr (e_y), .p_addr (e_p), .rows (e_rows[9:0]), .cols (e_cols),
+        .a_addr (e_a), .b_addr (e_b), .y_addr (e_y), .p_addr (e_p), .rows (e_rows[9:0]), .cols (e_cols), .rep (e_rep),
         .arvalid(u_arv[0]), .araddr(u_ara[0]), .arlen(u_arl[0]), .arready(M_AXI_ARREADY && u_ch[0]),
         .rvalid (M_AXI_RVALID && u_ch[0]), .rdata(M_AXI_RDATA), .rlast(M_AXI_RLAST),
         .awvalid(u_awv[0]), .awaddr(u_awa[0]), .awlen(u_awl[0]), .awready(M_AXI_AWREADY && u_ch[0]),
